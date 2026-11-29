@@ -5,29 +5,16 @@ powershell.exe -NoProfile -Command "if (([Security.Principal.WindowsPrincipal] [
 if errorlevel 10 exit /b 0
 if errorlevel 1 exit /b 1
 
-pushd "%~dp0"
-if errorlevel 1 goto failure
+set "debugResult=1"
+pushd "%~dp0" || goto failure
 
-where dotnet >nul 2>&1
-if errorlevel 1 (
-    echo Install the .NET 10 SDK, then try again.
-    goto failure
-)
-
-dotnet build "ReShade Centralized.csproj" --configuration Debug
-if errorlevel 1 (
-    echo Debug build failed. The app was not started. See the errors above.
-    goto failure
-)
-
-echo Starting Debug. Activity messages will appear below.
-"%~dp0bin\Debug\net10.0-windows\win-x64\ReShade Centralized.exe"
-set "appResult=%errorlevel%"
+echo Building and starting Debug. Activity messages will appear below.
+dotnet run --project "ReShade Centralized.csproj" --configuration Debug
+set "debugResult=%errorlevel%"
 popd
-exit /b %appResult%
+if "%debugResult%"=="0" exit /b 0
 
 :failure
-echo Build stopped. Press any key to close this window.
+echo Debug stopped with exit code %debugResult%. Press any key to close this window.
 pause >nul
-popd
-exit /b 1
+exit /b %debugResult%

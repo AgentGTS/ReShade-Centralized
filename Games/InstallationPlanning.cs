@@ -94,8 +94,9 @@ public static class InstallationPlanner {
             throw new IOException("Profile destination already exists: " + profile);
 
         string centralConfig = Path.Combine(profile, "ReShade.ini");
-        ExistingInstallationNotice? notice =
-            InstallationInspection.InspectDirectory(directory, game.Api, game.Links, includePaths: true);
+        var inspectedFiles = new Dictionary<string, GameFileInspection>(StringComparer.OrdinalIgnoreCase);
+        ExistingInstallationNotice? notice = InstallationInspection.InspectDirectory(
+            directory, game.Api, game.Links, includePaths: true, InspectionPaths(directory).Select(InspectFile));
         string? conflict = notice?.BlocksInstallation == true ? notice.Message : null;
         var links = new List<InstallationLink>();
         var observations = new List<string> {
@@ -108,33 +109,32 @@ public static class InstallationPlanner {
         AddLink(config, centralConfig);
 
         var removedLinks = new List<string>();
+        var checkedDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { directory };
         foreach (OwnedLink old in game.Links) {
-            LocalFiles.CheckParents(old.Path);
+            if (checkedDirectories.Add(Path.GetDirectoryName(Path.GetFullPath(old.Path))!))
+                LocalFiles.CheckParents(old.Path);
+            GameFileInspection file = InspectFile(old.Path);
             bool remains = links.Any(link => LocalFiles.Same(link.Path, old.Path));
-            bool exists = LocalFiles.Exists(old.Path) || Directory.Exists(old.Path);
-            bool owned = exists && IsOwnedLink(old);
-            if (exists && !owned && (!remains || !CanReplaceReShadeLink(old.Path))) {
+            bool exists = file.Exists || file.IsDirectory;
+            bool owned = file.PointsTo(old.Target);
+            if (exists && !owned && (!remains || !file.CanReplaceLink)) {
                 conflict = "Managed files were changed outside this app. " +
                     "Resolve this path before installing: " + old.Path;
                 continue;
             }
 
-            if (!remains && owned)
+            if (!remains && owned) {
                 removedLinks.Add(old.Path);
-            Observe(old.Path);
-        }
-
-        foreach (string path in InspectionPaths(directory)) {
-            Observe(path);
+                observations.Add($"Remove {old.Path} -> {old.Target}");
+            }
         }
 
         string? preset = null;
         string? presetHash = null;
         string? sourceHash = null;
-        string? source = conflict == null && !File.Exists(centralConfig) && HasFileTarget(config) ? config : null;
+        string? source = conflict == null && !File.Exists(centralConfig) && InspectFile(config).HasFileTarget
+            ? config : null;
         if (source != null) {
-            observations.Add("Configuration source: " + source);
-            Observe(source);
             byte[] contents = ConfigurationService.ReadConfigurationBytes(source);
             sourceHash = Convert.ToHexString(SHA256.HashData(contents));
             observations.Add("Configuration contents: " + sourceHash);
@@ -148,10 +148,24 @@ public static class InstallationPlanner {
             }
         }
 
+        for (int i = 0; i < links.Count; i++) {
+            InstallationLink link = links[i];
+            if (link.Previous is { LinkTarget: null } file) {
+                string hash = link.Path == source ? sourceHash! : LocalFiles.Hash(link.Path);
+                link = link with { Previous = file with { Hash = hash } };
+                links[i] = link;
+            }
+
+            observations.Add(link.Previous switch {
+                { Hash: { } hash } => "Prior file: " + hash,
+                { LinkTarget: { } linkTarget } => "Prior link: " + linkTarget,
+                _ => link.ExpectedOwnedTarget == null ? "Missing" : "Managed link: " + link.ExpectedOwnedTarget
+            });
+        }
+
         string[] localPaths = ConfigurationService.LocalSearchPaths(game, false)
             .Concat(ConfigurationService.LocalSearchPaths(game, true)).ToArray();
         observations.AddRange(localPaths);
-        observations.Add(preset ?? "");
         string fingerprint = LocalFiles.HashText(string.Join("\n", observations));
         return new(directory, profile, links, removedLinks, localPaths, preset, fingerprint, conflict) {
             Executable = executable,
@@ -168,25 +182,26 @@ public static class InstallationPlanner {
                 return;
             }
 
-            OwnedLink? owned = game.Links.FirstOrDefault(link => LocalFiles.Same(link.Path, path) && IsOwnedLink(link));
-            if (owned == null && LocalFiles.Link(path) != null && !CanReplaceReShadeLink(path))
+            GameFileInspection file = InspectFile(path);
+            OwnedLink? owned = game.Links.FirstOrDefault(link =>
+                LocalFiles.Same(link.Path, path) && file.PointsTo(link.Target));
+            if (owned == null && file.LinkTarget != null && !file.CanReplaceLink)
                 conflict = "An unmanaged symbolic link occupies this path. Resolve it before installing: " + path;
 
-            if (Directory.Exists(path))
+            if (file.IsDirectory)
                 conflict = "A directory occupies a required file path. Resolve it before installing: " + path;
 
-            string? previousTarget = LocalFiles.Link(path);
-            ExistingFile? previous = LocalFiles.Exists(path) && owned == null
-                ? new(previousTarget) { Hash = previousTarget == null ? LocalFiles.Hash(path) : null }
-                : null;
-            observations.Add("Prior file: " + (owned?.Target ?? previousTarget ?? previous?.Hash ?? "missing"));
+            ExistingFile? previous = owned == null && file.Exists ? new(file.LinkTarget) : null;
             links.Add(new(path, target, previous) { ExpectedOwnedTarget = owned?.Target });
         }
 
-        void Observe(string path) {
-            string? link = LocalFiles.Link(path);
-            string contents = HasFileTarget(path) ? LocalFiles.Hash(path) : "missing";
-            observations.Add(path + "=" + (link != null ? "link:" + link + ":" : "") + contents);
+        GameFileInspection InspectFile(string path) {
+            string fullPath = Path.GetFullPath(path);
+            if (!inspectedFiles.TryGetValue(fullPath, out GameFileInspection? file)) {
+                file = new GameFileInspection(fullPath);
+                inspectedFiles.Add(fullPath, file);
+            }
+            return file;
         }
     }
 

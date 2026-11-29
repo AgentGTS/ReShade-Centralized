@@ -45,7 +45,13 @@ public sealed partial class MainForm {
         List<GameDisplayRow> Games,
         Dictionary<RuntimeBuild, string> RuntimeVersions,
         VulkanInspection Vulkan,
-        Dictionary<string, bool> PackageCompleteness);
+        Dictionary<string, bool> PackageCompleteness) {
+        public (IReadOnlyList<ShaderPackage> Catalog, IReadOnlyDictionary<string, string> Sources)?
+            GamePackageSources { get; init; }
+
+        public IReadOnlyDictionary<string, string>? PackageSourcesFor(IReadOnlyList<ShaderPackage> catalog) =>
+            GamePackageSources is { } cached && ReferenceEquals(cached.Catalog, catalog) ? cached.Sources : null;
+    }
 
     private ViewPresentation? presentation;
     private bool storageLoadFailed;
@@ -68,31 +74,35 @@ public sealed partial class MainForm {
         if (!storageLoadFailed || operationCancellation != null || closeAfterOperation || storage.State != null)
             return;
 
+        if (ShowStorageSetup() is { } directory)
+            await LoadStorageAsync(directory);
+    }
+
+    private string? ShowStorageSetup() {
         using var setup = new SetupDialog();
-        if (setup.ShowDialog(this) == DialogResult.OK)
-            await LoadStorageAsync(setup.CentralRoot);
+        return setup.ShowDialog(this) == DialogResult.OK ? setup.CentralRoot : null;
     }
 
     private async Task LoadStorageAsync(string? replacementDirectory = null) {
         bool closeAfterSetup = false;
         await RunOperationAsync("Loading central storage", async cancellationToken => {
-            if (replacementDirectory == null)
+            string? directory = replacementDirectory;
+            if (directory == null) {
                 await Task.Run(() => storage.Open(cancellationToken), cancellationToken);
-            else
-                await storage.InitializeAsync(replacementDirectory, cancellationToken);
-
-            cancellationToken.ThrowIfCancellationRequested();
-
-            while (storage.State == null) {
-                using var setup = new SetupDialog();
-                if (setup.ShowDialog(this) != DialogResult.OK) {
-                    closeAfterSetup = true;
-                    throw new OperationCanceledException(cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (storage.State == null) {
+                    directory = ShowStorageSetup();
+                    if (directory == null) {
+                        closeAfterSetup = true;
+                        throw new OperationCanceledException(cancellationToken);
+                    }
                 }
-
-                await storage.InitializeAsync(setup.CentralRoot, cancellationToken);
             }
 
+            if (directory != null)
+                await storage.InitializeAsync(directory, cancellationToken);
+
+            cancellationToken.ThrowIfCancellationRequested();
             storageLoading.Report(new("Loading shader catalog"));
             catalog = await Task.Run(() => shaderCatalog.CatalogAsync(progress, cancellationToken), cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
@@ -111,31 +121,14 @@ public sealed partial class MainForm {
         if (operationCancellation != null || IsDisposed || Disposing)
             return;
 
-        operationCancellation = new();
-        CancellationTokenSource currentOperation = operationCancellation;
+        using var currentOperation = new CancellationTokenSource();
+        operationCancellation = currentOperation;
         OperationResult result = OperationResult.Failed;
         bool presentationApplied = false;
-        storageLoadFailed = false;
 
-        if (showStorageLoading)
-            SetStorageControlsLocked(true);
-
-        tabs.Enabled = showStorageLoading;
-        chooseStorageButton.Visible = false;
-        cancelButton.Text = "Cancel";
-        cancelButton.Enabled = true;
-        WriteLog(description);
-        IProgress<StorageLoadProgress>? loadingProgress = null;
-
-        if (showStorageLoading) {
-            storageLoading.BeginLoading();
-            storageLoading.BringToFront();
-            loadingProgress = new Progress<StorageLoadProgress>(value => {
-                if (!IsDisposed && !closeAfterOperation && ReferenceEquals(operationCancellation, currentOperation))
-                    storageLoading.Report(value);
-            });
-        }
         try {
+            IProgress<StorageLoadProgress>? loadingProgress =
+                BeginOperation(description, currentOperation, showStorageLoading);
             await action(currentOperation.Token);
             currentOperation.Token.ThrowIfCancellationRequested();
             if (IsDisposed || Disposing)
@@ -152,47 +145,94 @@ public sealed partial class MainForm {
             result = OperationResult.Cancelled;
             WriteLog("Cancelled. Completed work was kept; unfinished changes were rolled back.");
         } catch (Exception error) {
-            if (showStorageLoading && !IsDisposed && !Disposing)
-                storageLoading.EndLoading("Central storage unavailable");
-
             ReportError(error);
         } finally {
-            if (!presentationApplied && !showStorageLoading && !closeAfterOperation && !IsDisposed && !Disposing) {
-                try {
+            try {
+                if (!presentationApplied && !showStorageLoading && !closeAfterOperation && !IsDisposed && !Disposing)
                     await RefreshViewAsync(CancellationToken.None);
-                } catch (Exception error) {
-                    ReportError(error);
-                }
-            }
-
-            currentOperation.Dispose();
-            operationCancellation = null;
-            if (!IsDisposed && !Disposing) {
-                storageLoadFailed = showStorageLoading && result != OperationResult.Completed;
-                if (showStorageLoading) {
-                    storageLoading.EndLoading(
-                        result == OperationResult.Completed ? null
-                        : result == OperationResult.Cancelled ? "Loading cancelled"
-                        : "Central storage unavailable");
-                }
-
-                cancelButton.Text = storageLoadFailed ? "Retry" : "Cancel";
-                cancelButton.Enabled = storageLoadFailed && !closeAfterOperation;
-                chooseStorageButton.Visible = storageLoadFailed && storage.State == null && !closeAfterOperation;
-                tabs.Enabled = !closeAfterOperation;
-                statusLabel.Text = result switch {
-                    OperationResult.Completed => "Ready",
-                    OperationResult.Cancelled => "Cancelled",
-                    _ => "Operation failed"
-                };
-
-                if (showStorageLoading || closeAfterOperation)
-                    SetStorageControlsLocked(storageLoadFailed || closeAfterOperation);
-
-                if (closeAfterOperation)
-                    BeginInvoke(Close);
+            } catch (Exception error) {
+                ReportError(error);
+            } finally {
+                operationCancellation = null;
+                FinishOperation(result, showStorageLoading);
             }
         }
+    }
+
+    private IProgress<StorageLoadProgress>? BeginOperation(
+        string description, CancellationTokenSource currentOperation, bool showStorageLoading) {
+        gameWarningRefreshCancellation?.Cancel();
+        storageLoadFailed = false;
+        if (showStorageLoading)
+            SetStorageControlsLocked(true);
+
+        tabs.Enabled = showStorageLoading;
+        chooseStorageButton.Visible = false;
+        cancelButton.Text = "Cancel";
+        cancelButton.Enabled = true;
+        WriteLog(description);
+
+        if (!showStorageLoading)
+            return null;
+
+        storageLoading.BeginLoading();
+        storageLoading.BringToFront();
+        return new Progress<StorageLoadProgress>(value => {
+            if (!IsDisposed && !closeAfterOperation && ReferenceEquals(operationCancellation, currentOperation))
+                storageLoading.Report(value);
+        });
+    }
+
+    private void FinishOperation(OperationResult result, bool showStorageLoading) {
+        if (IsDisposed || Disposing)
+            return;
+
+        storageLoadFailed = showStorageLoading && result != OperationResult.Completed;
+        if (showStorageLoading) {
+            storageLoading.EndLoading(result switch {
+                OperationResult.Completed => null,
+                OperationResult.Cancelled => "Loading cancelled",
+                _ => "Central storage unavailable"
+            });
+        }
+
+        bool canRetry = storageLoadFailed && !closeAfterOperation;
+        cancelButton.Text = storageLoadFailed ? "Retry" : "Cancel";
+        cancelButton.Enabled = canRetry;
+        chooseStorageButton.Visible = canRetry && storage.State == null;
+        if (!closeAfterOperation)
+            UpdateActionAvailability();
+        tabs.Enabled = !closeAfterOperation;
+        statusLabel.Text = result switch {
+            OperationResult.Completed => "Ready",
+            OperationResult.Cancelled => "Cancelled",
+            _ => "Operation failed"
+        };
+
+        if (showStorageLoading || closeAfterOperation)
+            SetStorageControlsLocked(storageLoadFailed || closeAfterOperation);
+
+        if (closeAfterOperation)
+            BeginInvoke(Close);
+    }
+
+    private void CloseWhenIdle(object? sender, FormClosingEventArgs e) {
+        if (!closeAfterOperation || operationCancellation != null)
+            shutdownDeadline.Request();
+
+        if (operationCancellation is not { } activeOperation)
+            return;
+
+        e.Cancel = true;
+        closeAfterOperation = true;
+        Text = "Closing ReShade Centralized - close again to exit immediately";
+        SetStorageControlsLocked(true);
+        tabs.Enabled = false;
+        cancelButton.Enabled = false;
+        chooseStorageButton.Visible = false;
+        activeOperation.Cancel();
+        storageLoading.Report(new("Closing; close again to exit immediately"));
+        WriteLog("Closing; close again to exit immediately. Waiting briefly for active work to stop.");
     }
 
     private enum OperationResult {
@@ -202,13 +242,8 @@ public sealed partial class MainForm {
     }
 
     private void WriteLog(string text) {
-        if (IsDisposed)
+        if (IsDisposed || Disposing)
             return;
-
-        if (InvokeRequired) {
-            BeginInvoke(() => WriteLog(text));
-            return;
-        }
 
         if (activityLog.TextLength > 100000)
             activityLog.Text = activityLog.Text[^80000..];
@@ -218,8 +253,8 @@ public sealed partial class MainForm {
 #if DEBUG
         debugConsole.TryWrite(message);
 #endif
-        string summary = text.Replace('\r', ' ').Replace('\n', ' ');
-        statusLabel.Text = summary.Length > 100 ? summary[..100] + "\u2026" : summary;
+        string summary = text.Length > 100 ? text[..100] + "\u2026" : text;
+        statusLabel.Text = summary.Replace('\r', ' ').Replace('\n', ' ');
     }
 
     private void ReportError(Exception error) {
@@ -241,38 +276,44 @@ public sealed partial class MainForm {
     private ViewPresentation PrepareView(
         CancellationToken cancellationToken,
         IProgress<StorageLoadProgress>? progress,
-        IReadOnlyList<ShaderPackage> packages) {
+        IReadOnlyList<ShaderPackage> packages,
+        ViewPresentation? previous) {
         ManagerState? state = storage.State;
-        List<GameDisplayRow> games = PrepareGames(state, cancellationToken, progress, packages);
         var reportWatch = Stopwatch.StartNew();
+        ShaderInventory inventory = ShaderFiles.InspectPackages(state, cancellationToken,
+            progress == null ? null : ReportPackageProgress);
+        IReadOnlyDictionary<string, string>? knownSources =
+            ReferenceEquals(previous?.State, state) ? previous?.PackageSourcesFor(packages) : null;
+        var (games, packageSources) =
+            PrepareGamesWithInventory(state, cancellationToken, progress, packages, inventory, knownSources);
 
         cancellationToken.ThrowIfCancellationRequested();
         progress?.Report(new("Checking runtime and Vulkan"));
-        Dictionary<RuntimeBuild, string> versions = Enum.GetValues<RuntimeBuild>()
+        Dictionary<RuntimeBuild, string> versions = RuntimeService.Builds
             .ToDictionary(build => build, build => GetInstalledRuntimeVersion(state, build));
         VulkanInspection inspection = vulkan.Inspect(state);
-        var completeness = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (InstalledPackage package in state?.Packages ?? []) {
-            cancellationToken.ThrowIfCancellationRequested();
-            completeness[package.Id] = ShaderFiles.IsPackageComplete(package, state!.Paths);
-
-            if (reportWatch.ElapsedMilliseconds >= 100 || completeness.Count == state.Packages.Count) {
-                progress?.Report(new("Checking shader packages", completeness.Count, state.Packages.Count));
-                reportWatch.Restart();
-            }
-        }
 
         cancellationToken.ThrowIfCancellationRequested();
-        return new(state, games, versions, inspection, completeness);
+        return new(state, games, versions, inspection, inventory.Completeness) {
+            GamePackageSources = packageSources == null ? null : (packages, packageSources)
+        };
+
+        void ReportPackageProgress(int completed, int total) {
+            if (reportWatch.ElapsedMilliseconds < 100 && completed != total)
+                return;
+
+            progress!.Report(new("Checking shader packages", completed, total));
+            reportWatch.Restart();
+        }
     }
 
     private async Task RefreshViewAsync(
         CancellationToken cancellationToken,
         IProgress<StorageLoadProgress>? progress = null) {
         List<ShaderPackage> currentCatalog = catalog;
+        ViewPresentation? previous = presentation;
         ViewPresentation prepared = await Task.Run(
-            () => PrepareView(cancellationToken, progress, currentCatalog),
+            () => PrepareView(cancellationToken, progress, currentCatalog, previous),
             cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
 

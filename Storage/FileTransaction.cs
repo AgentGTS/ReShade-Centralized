@@ -13,13 +13,14 @@ public sealed class FileTransaction : IDisposable {
     private readonly ILayerRegistry? registry;
     private readonly Action<string>? reportWarning;
     private readonly TransactionJournal journal = new();
-    private readonly HashSet<string> captured = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, FileSnapshot> snapshots = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, FileMutation> currentMutations = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly JsonSerializerOptions CompactJson = new(ManagerState.Json) {
         WriteIndented = false
     };
 
-    private bool done;
+    internal bool IsComplete { get; private set; }
 
     public FileTransaction(
         string recovery,
@@ -37,13 +38,13 @@ public sealed class FileTransaction : IDisposable {
         Flush();
     }
 
-    private void Capture(string path) {
+    private FileSnapshot Capture(string path) {
         EnsureActive();
         path = Path.GetFullPath(path);
         CheckParents(path);
 
-        if (captured.Contains(path))
-            return;
+        if (snapshots.TryGetValue(path, out FileSnapshot? snapshot))
+            return snapshot;
 
         if (Directory.Exists(path))
             throw new IOException("Expected a file, found a directory: " + path);
@@ -56,23 +57,22 @@ public sealed class FileTransaction : IDisposable {
             if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
                 throw new IOException("Cannot capture an unsupported file reparse point: " + path);
             entry.Backup = journal.Files.Count.ToString("D6") + ".bak";
-            File.Copy(path, Path.Combine(directory, entry.Backup));
-            using (var backup = new FileStream(Path.Combine(directory, entry.Backup), FileMode.Open, FileAccess.ReadWrite))
-            {
+            string backupPath = Path.Combine(directory, entry.Backup);
+            File.Copy(path, backupPath);
+            using (var backup = new FileStream(backupPath, FileMode.Open, FileAccess.ReadWrite)) {
                 backup.Flush(flushToDisk: true);
             }
-            entry.Hash = Hash(Path.Combine(directory, entry.Backup));
+            entry.Hash = Hash(backupPath);
         }
 
-        Append(new JournalEvent { File = entry });
-        journal.Files.Add(entry);
-        captured.Add(path);
+        RecordSnapshot(entry);
+        return entry;
     }
 
-    public void WriteText(string path, string text) => WriteBytes(path, Encoding.UTF8.GetBytes(text));
+    public void WriteText(string path, string text) =>
+        WriteBytes(Capture(path).Path, Encoding.UTF8.GetBytes(text), requireAbsent: false);
 
-    private void WriteBytes(string path, byte[] bytes, bool requireAbsent = false) {
-        Capture(path);
+    private string WriteBytes(string path, byte[] bytes, bool requireAbsent) {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try {
@@ -80,8 +80,10 @@ public sealed class FileTransaction : IDisposable {
             if (!requireAbsent)
                 DeleteTargetIfUnchanged(path);
 
-            MoveIntoMissingPath(temp, path);
-            RecordMutation(path, FileMutationKind.Contents, Convert.ToHexString(SHA256.HashData(bytes)));
+            MoveWithRetry(temp, path, overwrite: false);
+            string hash = Convert.ToHexString(SHA256.HashData(bytes));
+            RecordMutation(path, FileMutationKind.Contents, hash);
+            return hash;
         } finally {
             if (File.Exists(temp))
                 File.Delete(temp);
@@ -98,58 +100,73 @@ public sealed class FileTransaction : IDisposable {
     }
 
     internal bool CopyIfUnchanged(
-        string source, string target, string? expectedHash, CancellationToken cancellationToken = default) {
+        string source, string target, string? expectedHash, CancellationToken cancellationToken = default) =>
+        CopyIfTargetUnchanged(source, target, expectedHash, cancellationToken) != null;
+
+    internal string? CopyValidated(
+        string source,
+        string target,
+        string? expectedHash,
+        CancellationToken cancellationToken,
+        string? expectedSourceHash = null) {
+        string? copiedHash = CopyIfTargetUnchanged(source, target, expectedHash, cancellationToken, expectedSourceHash);
+        if (copiedHash != null && Hash(target, cancellationToken) != copiedHash)
+            throw new IOException("The copied file changed during installation: " + target);
+
+        return copiedHash;
+    }
+
+    private string? CopyIfTargetUnchanged(
+        string source,
+        string target,
+        string? expectedHash,
+        CancellationToken cancellationToken,
+        string? expectedSourceHash = null) {
         cancellationToken.ThrowIfCancellationRequested();
-        if (expectedHash == null)
-            return CopyIfAbsent(source, target, cancellationToken);
-
         target = Path.GetFullPath(target);
-        if (!CaptureIfUnchanged(target, expectedHash))
-            return false;
-
-        CopyStaged(source, target, false, cancellationToken);
-        return true;
+        bool canCopy = expectedHash == null ? CaptureIfAbsent(target) : CaptureIfUnchanged(target, expectedHash);
+        return canCopy
+            ? CopyStaged(source, target, expectedHash == null, cancellationToken, expectedSourceHash)
+            : null;
     }
 
     internal bool WriteTextIfAbsent(string path, string text) =>
         WriteBytesIfAbsent(path, Encoding.UTF8.GetBytes(text));
 
-    internal bool WriteTextIfUnchanged(string path, string? expectedHash, string text) {
-        byte[] bytes = Encoding.UTF8.GetBytes(text);
-        if (expectedHash == null)
-            return WriteBytesIfAbsent(path, bytes);
-
+    internal string? WriteBytesIfUnchanged(string path, string? expectedHash, byte[] bytes) {
         path = Path.GetFullPath(path);
-        if (!CaptureIfUnchanged(path, expectedHash))
-            return false;
+        bool canWrite = expectedHash == null ? CaptureIfAbsent(path) : CaptureIfUnchanged(path, expectedHash);
 
-        WriteBytes(path, bytes);
-        return true;
+        return canWrite ? WriteBytes(path, bytes, requireAbsent: expectedHash == null) : null;
     }
 
     private bool CaptureIfUnchanged(string path, string expectedHash) {
-        if (captured.Contains(path))
+        if (snapshots.ContainsKey(path))
             throw new InvalidOperationException("A validated replacement must be the first change to this file: " + path);
 
-        Capture(path);
-        FileSnapshot snapshot = journal.Files.First(item => Same(item.Path, path));
+        FileSnapshot snapshot = Capture(path);
         return snapshot.Backup != null && string.Equals(snapshot.Hash, expectedHash, StringComparison.OrdinalIgnoreCase);
     }
 
-    internal bool CopyIfAbsent(string source, string target, CancellationToken cancellationToken = default) {
-        cancellationToken.ThrowIfCancellationRequested();
+    internal bool CopyIfAbsent(string source, string target, CancellationToken cancellationToken = default) =>
+        CopyIfTargetUnchanged(source, target, null, cancellationToken) != null;
+
+    private bool CaptureIfAbsent(string path) {
         EnsureActive();
-        target = Path.GetFullPath(target);
-        CheckParents(target);
-        if (Exists(target) || Directory.Exists(target))
+        CheckParents(path);
+        if (Exists(path) || Directory.Exists(path))
             return false;
 
-        Capture(target);
-        CopyStaged(source, target, true, cancellationToken);
+        Capture(path);
         return true;
     }
 
-    private void CopyStaged(string source, string target, bool requireAbsent, CancellationToken cancellationToken) {
+    private string CopyStaged(
+        string source,
+        string target,
+        bool requireAbsent,
+        CancellationToken cancellationToken,
+        string? expectedSourceHash = null) {
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         string temp = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try {
@@ -167,37 +184,34 @@ public sealed class FileTransaction : IDisposable {
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            string copiedHash = Convert.ToHexString(hash.GetHashAndReset());
+            if (expectedSourceHash != null
+                && !string.Equals(copiedHash, expectedSourceHash, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("The source file changed before installation: " + source);
+
             if (!requireAbsent)
                 DeleteTargetIfUnchanged(target);
-            MoveIntoMissingPath(temp, target);
-            RecordMutation(target, FileMutationKind.Contents, Convert.ToHexString(hash.GetHashAndReset()));
+            MoveWithRetry(temp, target, overwrite: false);
+            RecordMutation(target, FileMutationKind.Contents, copiedHash);
+            return copiedHash;
         } finally {
             if (File.Exists(temp))
                 File.Delete(temp);
         }
     }
 
-    internal bool WriteBytesIfAbsent(string path, byte[] bytes) {
-        EnsureActive();
-        path = Path.GetFullPath(path);
-        CheckParents(path);
-        if (Exists(path) || Directory.Exists(path))
-            return false;
-
-        WriteBytes(path, bytes, requireAbsent: true);
-        return true;
-    }
+    internal bool WriteBytesIfAbsent(string path, byte[] bytes) =>
+        WriteBytesIfUnchanged(path, expectedHash: null, bytes) != null;
 
     public void Delete(string path) {
-        Capture(path);
-        DeleteTargetIfUnchanged(path);
+        DeleteTargetIfUnchanged(Capture(path).Path);
     }
 
     internal bool DeleteIfUnchanged(string path, string? expectedTarget = null, string? expectedHash = null) {
         EnsureActive();
         path = Path.GetFullPath(path);
         CheckParents(path);
-        if (captured.Contains(path))
+        if (snapshots.ContainsKey(path))
             throw new InvalidOperationException("A validated removal must be the first change to this file: " + path);
 
         using SafeFileHandle handle = OpenUnregisterFile(path, 0x80010000, FileShare.Read, 0, 3, 0x00200000, 0);
@@ -231,15 +245,10 @@ public sealed class FileTransaction : IDisposable {
             if (entry.Hash != expectedHash)
                 return false;
             entry.Backup = journal.Files.Count.ToString("D6") + ".bak";
-            contents.Position = 0;
-            using var backup = File.Create(Path.Combine(directory, entry.Backup));
-            contents.CopyTo(backup);
-            backup.Flush(flushToDisk: true);
+            BackUpContents(contents, entry.Backup);
         }
 
-        Append(new JournalEvent { File = entry });
-        journal.Files.Add(entry);
-        captured.Add(path);
+        RecordSnapshot(entry);
         byte deleteFile = 1;
         if (!MarkUnregisterFileForDeletion(handle, 4, ref deleteFile, 1)) {
             throw new IOException(
@@ -254,7 +263,7 @@ public sealed class FileTransaction : IDisposable {
         EnsureActive();
         path = Path.GetFullPath(path);
         CheckParents(path);
-        if (captured.Contains(path))
+        if (snapshots.ContainsKey(path))
             throw new InvalidOperationException("A validated rewrite must be the first change to this file: " + path);
 
         using SafeFileHandle handle = OpenUnregisterFile(path, 0xC0000000, FileShare.Read, 0, 3, 0x00200000, 0);
@@ -282,15 +291,9 @@ public sealed class FileTransaction : IDisposable {
             ExpectedModifiedHash = Convert.ToHexString(SHA256.HashData(replacement))
         };
 
-        contents.Position = 0;
-        using (var backup = File.Create(Path.Combine(directory, entry.Backup))) {
-            contents.CopyTo(backup);
-            backup.Flush(flushToDisk: true);
-        }
+        BackUpContents(contents, entry.Backup);
+        RecordSnapshot(entry);
 
-        Append(new JournalEvent { File = entry });
-        journal.Files.Add(entry);
-        captured.Add(path);
         try {
             contents.Position = 0;
             contents.Write(replacement);
@@ -298,10 +301,7 @@ public sealed class FileTransaction : IDisposable {
             contents.Flush(flushToDisk: true);
         } catch {
             using var backup = File.OpenRead(Path.Combine(directory, entry.Backup));
-            contents.Position = 0;
-            backup.CopyTo(contents);
-            contents.SetLength(backup.Length);
-            contents.Flush(flushToDisk: true);
+            RestoreContents(backup, contents);
             throw;
         }
 
@@ -344,6 +344,18 @@ public sealed class FileTransaction : IDisposable {
         using var backup = new FileStream(backupPath, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (Convert.ToHexString(SHA256.HashData(backup)) != snapshot.Hash)
             throw new InvalidDataException("Recovery data changed while it was being restored: " + snapshot.Path);
+
+        RestoreContents(backup, contents);
+    }
+
+    private void BackUpContents(FileStream contents, string backupName) {
+        contents.Position = 0;
+        using var backup = File.Create(Path.Combine(directory, backupName));
+        contents.CopyTo(backup);
+        backup.Flush(flushToDisk: true);
+    }
+
+    private static void RestoreContents(FileStream backup, FileStream contents) {
         backup.Position = 0;
         contents.Position = 0;
         backup.CopyTo(contents);
@@ -476,16 +488,15 @@ public sealed class FileTransaction : IDisposable {
         if (registry == null)
             throw new InvalidOperationException("No registry backend.");
 
-        if (!journal.Registry.Any(snapshot => snapshot.Registration == key)) {
-            var snapshot = new RegistrySnapshot(key, registry.Read(key));
+        RegistrySnapshot? snapshot = journal.Registry.Find(item => item.Registration == key);
+        if (snapshot == null) {
+            snapshot = new RegistrySnapshot(key, registry.Read(key));
             Append(new JournalEvent { Registry = snapshot });
             journal.Registry.Add(snapshot);
         }
 
         RegistryMutation? last = journal.RegistryMutations.LastOrDefault(item => item.Registration == key);
-        int? expected = last == null
-            ? journal.Registry.First(item => item.Registration == key).PreviousValue
-            : last.Value;
+        int? expected = last == null ? snapshot.PreviousValue : last.Value;
         if (registry.Read(key) != expected)
             throw new IOException("The Vulkan registry value changed during this operation: " + key.Manifest);
 
@@ -499,19 +510,26 @@ public sealed class FileTransaction : IDisposable {
         EnsureActive();
         journal.Status = "committed";
         Flush();
-        done = true;
+        IsComplete = true;
         TransactionRecovery.Cleanup(directory, reportWarning);
     }
 
     private void EnsureActive() {
-        if (done)
+        if (IsComplete)
             throw new InvalidOperationException("This file transaction has already completed.");
     }
 
+    private void RecordSnapshot(FileSnapshot snapshot) {
+        Append(new JournalEvent { File = snapshot });
+        journal.Files.Add(snapshot);
+        snapshots.Add(snapshot.Path, snapshot);
+    }
+
     private void RecordMutation(string path, FileMutationKind kind, string? value) {
-        var mutation = new FileMutation { Path = Path.GetFullPath(path), Kind = kind, Value = value };
+        var mutation = new FileMutation { Path = path, Kind = kind, Value = value };
         Append(new JournalEvent { Mutation = mutation });
         journal.Mutations.Add(mutation);
+        currentMutations[path] = mutation;
     }
 
     private static void WriteTemporaryFile(string path, byte[] bytes) {
@@ -520,46 +538,34 @@ public sealed class FileTransaction : IDisposable {
         file.Flush(flushToDisk: true);
     }
 
-    private void EnsureTargetUnchanged(string path) {
-        path = Path.GetFullPath(path);
-        CheckParents(path);
-        FileMutation? last = journal.Mutations.LastOrDefault(item => Same(item.Path, path));
-        FileSnapshot snapshot = journal.Files.First(item => Same(item.Path, path));
-        if (last == null ? !TransactionRecovery.AlreadyOriginal(snapshot) : !TransactionRecovery.MatchesMutation(path, last))
-            throw new IOException("The file changed during this operation and was preserved: " + path);
-    }
-
     private void DeleteTargetIfUnchanged(string path) {
-        path = Path.GetFullPath(path);
-        EnsureTargetUnchanged(path);
-        if (!Exists(path))
-            return;
+        CheckParents(path);
+        if (!currentMutations.TryGetValue(path, out FileMutation? mutation)) {
+            FileSnapshot snapshot = snapshots[path];
+            if (snapshot.LinkTarget is { } linkTarget) {
+                if (Link(path) != linkTarget)
+                    throw new IOException("The symbolic link changed and was preserved: " + path);
 
-        FileSnapshot snapshot = journal.Files.First(item => Same(item.Path, path));
-        FileMutation? mutation = journal.Mutations.LastOrDefault(item => Same(item.Path, path));
-        mutation ??= snapshot.LinkTarget != null
-            ? new FileMutation {
-                Path = path,
-                Kind = FileMutationKind.SymbolicLink,
-                Value = Path.GetFullPath(snapshot.LinkTarget, Path.GetDirectoryName(path)!)
-            }
-            : new FileMutation { Path = path, Kind = FileMutationKind.Contents, Value = snapshot.Hash };
-        DeleteClaimedFile(path, mutation);
-        RecordMutation(path, FileMutationKind.Missing, null);
-    }
-
-    internal static void MoveIntoMissingPath(string source, string target) {
-        for (int attempt = 0; ; attempt++) {
-            try {
-                File.Move(source, target, false);
-                return;
-            } catch (Exception error) when (error is IOException or UnauthorizedAccessException) {
-                int code = error.HResult & 0xffff;
-                if (attempt >= 5 || code is not (5 or 32 or 33))
-                    throw;
-                Thread.Sleep(25 << attempt);
+                mutation = new FileMutation {
+                    Path = path,
+                    Kind = FileMutationKind.SymbolicLink,
+                    Value = Path.GetFullPath(linkTarget, Path.GetDirectoryName(path)!)
+                };
+            } else if (snapshot.Hash != null) {
+                mutation = new FileMutation { Path = path, Kind = FileMutationKind.Contents, Value = snapshot.Hash };
             }
         }
+
+        if (mutation == null || mutation.Kind == FileMutationKind.Missing) {
+            if (Exists(path) || Directory.Exists(path))
+                throw new IOException("The file changed during this operation and was preserved: " + path);
+
+            return;
+        }
+
+        // Validate the current bytes on the same exclusive handle used for removal.
+        DeleteClaimedFile(path, mutation);
+        RecordMutation(path, FileMutationKind.Missing, null);
     }
 
     private void Append(JournalEvent entry) {
@@ -595,11 +601,11 @@ public sealed class FileTransaction : IDisposable {
     }
 
     public void Dispose() {
-        if (done)
+        if (IsComplete)
             return;
 
         TransactionRecovery.Rollback(directory, registry);
-        done = true;
+        IsComplete = true;
         TransactionRecovery.Cleanup(directory, reportWarning);
     }
 }

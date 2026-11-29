@@ -6,15 +6,17 @@ namespace ReShadeCentralized;
 internal sealed record StorageLoadProgress(string Phase, int Completed = 0, int Total = 0);
 
 internal sealed class StorageLoadingIndicator : Control {
+    private static readonly StorageLoadProgress opening = new("Opening saved state");
     private readonly System.Windows.Forms.Timer animation = new() { Interval = 40 };
     private readonly Stopwatch elapsed = new();
-    private StorageLoadProgress progress = new("Opening saved state");
+    private StorageLoadProgress progress = opening;
     private bool busy;
 
     public StorageLoadingIndicator() {
         Visible = false;
         TabStop = false;
         AccessibleRole = AccessibleRole.ProgressBar;
+        AccessibleDescription = opening.Phase;
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
             ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         animation.Tick += (_, _) => Invalidate();
@@ -24,7 +26,8 @@ internal sealed class StorageLoadingIndicator : Control {
         busy = true;
         Text = "Loading central storage";
         AccessibleName = Text;
-        progress = new("Opening saved state");
+        progress = opening;
+        AccessibleDescription = opening.Phase;
         elapsed.Restart();
         Visible = true;
         UpdateAnimation();
@@ -36,7 +39,9 @@ internal sealed class StorageLoadingIndicator : Control {
             return;
 
         progress = value;
-        AccessibleDescription = PhaseText();
+        AccessibleDescription = value.Total > 0
+            ? $"{value.Phase} ({value.Completed:N0} / {value.Total:N0})"
+            : value.Phase;
         Invalidate();
     }
 
@@ -48,12 +53,8 @@ internal sealed class StorageLoadingIndicator : Control {
         Text = failure ?? "";
         AccessibleName = Text;
         AccessibleDescription = failure == null ? "" : "Choose Retry to load central storage.";
-        progress = new(AccessibleDescription);
         Invalidate();
     }
-
-    private string PhaseText() => progress.Total > 0 ?
-        $"{progress.Phase} ({progress.Completed:N0} / {progress.Total:N0})" : progress.Phase;
 
     private void UpdateAnimation() =>
         animation.Enabled = busy && Visible && SystemInformation.UIEffectsEnabled;
@@ -68,6 +69,8 @@ internal sealed class StorageLoadingIndicator : Control {
         float scale = DeviceDpi / 96f;
         float center = Width / 2f;
         float top = (Height / 2f) - (70 * scale);
+        bool animated = busy && SystemInformation.UIEffectsEnabled;
+        long elapsedMilliseconds = animated ? elapsed.ElapsedMilliseconds : 0;
 
         if (busy) {
             var ring = new RectangleF(center - (20 * scale), top, 40 * scale, 40 * scale);
@@ -78,7 +81,7 @@ internal sealed class StorageLoadingIndicator : Control {
                 EndCap = LineCap.Round
             };
             e.Graphics.DrawEllipse(track, ring);
-            float angle = SystemInformation.UIEffectsEnabled ? (elapsed.ElapsedMilliseconds % 1200) * 0.3f : -90;
+            float angle = animated ? (elapsedMilliseconds % 1200) * 0.3f : -90;
             e.Graphics.DrawArc(accent, ring, angle, 250);
         }
 
@@ -88,7 +91,7 @@ internal sealed class StorageLoadingIndicator : Control {
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         var phase = new Rectangle(12, title.Bottom + (int)(6 * scale), Width - 24, (int)(26 * scale));
         TextRenderer.DrawText(
-            e.Graphics, PhaseText(), Font, phase, DarkTheme.Muted,
+            e.Graphics, AccessibleDescription, Font, phase, DarkTheme.Muted,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
 
         if (!busy)
@@ -105,9 +108,10 @@ internal sealed class StorageLoadingIndicator : Control {
             e.Graphics.FillRectangle(fill, bar.X, bar.Y, bar.Width * fraction, bar.Height);
         } else {
             int segment = Math.Max(1, width / 4);
-            double cycle = SystemInformation.UIEffectsEnabled ? (elapsed.ElapsedMilliseconds % 1600) / 1600.0 : 0.4;
-            int left = Math.Max(bar.Left, bar.Left - segment + (int)((width + segment) * cycle));
-            int right = Math.Min(bar.Right, bar.Left + (int)((width + segment) * cycle));
+            double cycle = animated ? (elapsedMilliseconds % 1600) / 1600.0 : 0.4;
+            int rightEdge = bar.Left + (int)((width + segment) * cycle);
+            int left = Math.Max(bar.Left, rightEdge - segment);
+            int right = Math.Min(bar.Right, rightEdge);
             e.Graphics.FillRectangle(fill, left, bar.Top, Math.Max(1, right - left), bar.Height);
         }
     }

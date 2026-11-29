@@ -30,18 +30,20 @@ internal sealed class NavigationTabs : TabControl {
         pageBounds.Inflate(1, 1);
         e.Graphics.DrawRectangle(border, pageBounds);
 
-        for (var index = 0; index < TabCount; index++) {
+        int selectedIndex = SelectedIndex;
+        bool enabled = Enabled;
+        int tabCount = TabCount;
+        Color pageBackground = DarkTheme.Background;
+        using var fill = new SolidBrush(pageBackground);
+        for (var index = 0; index < tabCount; index++) {
             Rectangle bounds = GetTabRect(index);
-            bool selected = SelectedIndex == index;
+            bool selected = selectedIndex == index;
             Color background = selected
                 ? DarkTheme.Surface
-                : hoveredIndex == index ? DarkTheme.Raised : DarkTheme.Background;
-            using var fill = new SolidBrush(background);
+                : hoveredIndex == index ? DarkTheme.Raised : pageBackground;
+            fill.Color = background;
             e.Graphics.FillRectangle(fill, bounds);
-            Color foreground = selected ? DarkTheme.Text : DarkTheme.Muted;
-
-            if (!Enabled)
-                foreground = SystemColors.GrayText;
+            Color foreground = !enabled ? SystemColors.GrayText : selected ? DarkTheme.Text : DarkTheme.Muted;
 
             TextRenderer.DrawText(
                 e.Graphics,
@@ -51,10 +53,10 @@ internal sealed class NavigationTabs : TabControl {
                 foreground,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             if (selected) {
-                using var accent = new SolidBrush(DarkTheme.Accent);
+                fill.Color = DarkTheme.Accent;
                 int thickness = LogicalToDeviceUnits(3);
                 e.Graphics.FillRectangle(
-                    accent,
+                    fill,
                     bounds.Left + 12,
                     bounds.Bottom - thickness,
                     bounds.Width - 24,
@@ -70,9 +72,13 @@ internal sealed class NavigationTabs : TabControl {
 
     protected override void OnMouseMove(MouseEventArgs e) {
         base.OnMouseMove(e);
+        int tabCount = TabCount;
+        if (hoveredIndex >= 0 && hoveredIndex < tabCount && GetTabRect(hoveredIndex).Contains(e.Location))
+            return;
+
         int hovered = -1;
-        for (var index = 0; index < TabCount; index++) {
-            if (GetTabRect(index).Contains(e.Location)) {
+        for (var index = 0; index < tabCount; index++) {
+            if (index != hoveredIndex && GetTabRect(index).Contains(e.Location)) {
                 hovered = index;
                 break;
             }

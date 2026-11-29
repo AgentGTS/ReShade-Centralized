@@ -1,6 +1,12 @@
 namespace ReShadeCentralized;
 
 internal sealed class HelpDialog : Form {
+    private static readonly Lazy<string> helpText = new(() => {
+        using var reader = new StreamReader(
+            typeof(HelpDialog).Assembly.GetManifestResourceStream("ReShadeCentralized.Help.txt")!);
+        return reader.ReadToEnd().ReplaceLineEndings(Environment.NewLine);
+    });
+
     public HelpDialog() {
         Text = "Help";
         ClientSize = new Size(780, 600);
@@ -12,8 +18,6 @@ internal sealed class HelpDialog : Form {
         Font = DarkTheme.BodyFont;
         AutoScaleMode = AutoScaleMode.Dpi;
 
-        using var reader = new StreamReader(
-            typeof(HelpDialog).Assembly.GetManifestResourceStream("ReShadeCentralized.Help.txt")!);
         var instructions = new TextBox {
             Multiline = true,
             ReadOnly = true,
@@ -22,7 +26,7 @@ internal sealed class HelpDialog : Form {
             Dock = DockStyle.Fill,
             Margin = Padding.Empty,
             AccessibleName = "Quick guide",
-            Text = reader.ReadToEnd().ReplaceLineEndings(Environment.NewLine)
+            Text = helpText.Value
         };
         instructions.Select(0, 0);
 

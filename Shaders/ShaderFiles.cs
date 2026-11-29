@@ -3,8 +3,11 @@ namespace ReShadeCentralized;
 public static class ShaderFiles {
     private static readonly string[] shaderSources = [".fx", ".fxh", ".h", ".hlsl"];
     private static readonly string[] shaderTypes = [.. shaderSources, ".cfg", ".txt", ".json"];
+    private static readonly string[] fallbackShaderTypes = [".fx", ".fxh"];
     private static readonly string[] textureTypes =
         [".png", ".dds", ".bmp", ".jpg", ".jpeg", ".tga", ".exr", ".webp", ".cube"];
+    private static readonly string[] noticeNames =
+        ["LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE", "AUTHORS", "CREDITS", "UNLICENSE", "README"];
 
     public static string PackageDirectory(string root, string id) {
         if (string.IsNullOrWhiteSpace(id) || Path.GetFileName(id) != id)
@@ -12,19 +15,77 @@ public static class ShaderFiles {
         return LocalFiles.Contained(root, id);
     }
 
-    public static bool IsPackageComplete(InstalledPackage package, CentralPaths paths) {
+    internal static ShaderInventory InspectPackages(
+        ManagerState? state,
+        CancellationToken cancellationToken,
+        Action<int, int>? progress = null) {
+        var inventory = new ShaderInventory();
+        if (state == null)
+            return inventory;
+
+        var observed = state.Games.Count > 0 ? new Dictionary<string, bool>(StringComparer.Ordinal) : null;
+        int checkedPackages = 0;
+        foreach (InstalledPackage package in state.Packages) {
+            cancellationToken.ThrowIfCancellationRequested();
+            observed?.Clear();
+            inventory.Completeness[package.Id] = IsPackageComplete(package, state.Paths, cancellationToken, observed);
+            if (observed != null) {
+                try {
+                    PresetShaderCheck.AddInstalledEffects(
+                        package, state.Paths, inventory.InstalledEffects, cancellationToken, observed);
+                } catch (Exception error) when (error is IOException or InvalidDataException
+                    or UnauthorizedAccessException or ArgumentException or NotSupportedException
+                    or System.Security.SecurityException) {
+                    inventory.EffectWarning = "Unable to check central shader packages: " + error.Message;
+                    observed = null;
+                }
+            }
+
+            progress?.Invoke(++checkedPackages, state.Packages.Count);
+        }
+
+        return inventory;
+    }
+
+    public static bool IsPackageComplete(InstalledPackage package, CentralPaths paths) =>
+        IsPackageComplete(package, paths, CancellationToken.None, observed: null);
+
+    private static bool IsPackageComplete(
+        InstalledPackage package,
+        CentralPaths paths,
+        CancellationToken cancellationToken,
+        Dictionary<string, bool>? observed) {
         if (!package.Files.Keys.Any(IsPayload))
             return false;
         try {
-            return package.Files.Keys.All(key => {
-                string[] parts = key.Split('/', 2);
-                if (parts.Length != 2 || parts[0] is not ("shaders" or "textures"))
+            string? shaderDirectory = null;
+            string? textureDirectory = null;
+            foreach (string key in package.Files.Keys) {
+                cancellationToken.ThrowIfCancellationRequested();
+                int slash = key.IndexOf('/');
+                if (slash < 0)
                     return false;
-                string root = parts[0] == "shaders" ? paths.Shaders : paths.Textures;
-                string file = LocalFiles.Contained(PackageDirectory(root, package.Id), parts[1]);
+                string? directory = key.AsSpan(0, slash) switch {
+                    "shaders" => shaderDirectory ??= PackageDirectory(paths.Shaders, package.Id),
+                    "textures" => textureDirectory ??= PackageDirectory(paths.Textures, package.Id),
+                    _ => null
+                };
+                if (directory == null)
+                    return false;
+
+                string file = LocalFiles.Contained(directory, key[(slash + 1)..]);
                 LocalFiles.CheckParents(file);
-                return LocalFiles.Link(file) == null && File.Exists(file);
-            });
+                if (LocalFiles.Link(file) != null)
+                    return false;
+
+                bool exists = File.Exists(file);
+                if (observed != null)
+                    observed[key] = exists;
+                if (!exists)
+                    return false;
+            }
+
+            return true;
         } catch (Exception error) when (error is IOException or ArgumentException or InvalidDataException) {
             return false;
         }
@@ -34,8 +95,8 @@ public static class ShaderFiles {
         InstalledPackage package,
         CentralPaths paths,
         CancellationToken cancellationToken = default) {
-        var actual = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach ((string? kind, string? root) in new[] {
+        var missing = package.Files.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach ((string kind, string root) in new[] {
             ("shaders", paths.Shaders),
             ("textures", paths.Textures)
         }) {
@@ -46,22 +107,24 @@ public static class ShaderFiles {
             foreach (string path in EnumerateFiles(directory)) {
                 cancellationToken.ThrowIfCancellationRequested();
                 string key = kind + "/" + Path.GetRelativePath(directory, path).Replace('\\', '/');
-                actual.Add(key);
                 if (!package.Files.TryGetValue(key, out string? hash) || LocalFiles.Hash(path, cancellationToken) != hash)
                 {
                     throw new IOException($"Local changes were found in {path}. Restore the original files, " +
                         "or use Shader packages > Purge shader folder to reinstall all central shader packages.");
                 }
+                missing.Remove(key);
             }
         }
 
-        if (package.Files.Keys.Any(value => !actual.Contains(value))) {
+        if (missing.Count > 0) {
             throw new IOException($"Files are missing from {package.Name}. Restore the original files, " +
                 "or use Shader packages > Purge shader folder, then Apply selection.");
         }
     }
 
-    public static IEnumerable<string> EnumerateFiles(string root) {
+    public static IEnumerable<string> EnumerateFiles(string root) => EnumerateFiles(root, visitDirectory: null);
+
+    private static IEnumerable<string> EnumerateFiles(string root, Action<string>? visitDirectory) {
         if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
             throw new IOException("Reparse-point directory is not supported: " + root);
 
@@ -72,32 +135,40 @@ public static class ShaderFiles {
             yield return file;
         }
 
-        foreach (string file in Directory.EnumerateDirectories(root).SelectMany(EnumerateFiles)) {
-            yield return file;
+        foreach (string directory in Directory.EnumerateDirectories(root)) {
+            visitDirectory?.Invoke(directory);
+            foreach (string file in EnumerateFiles(directory, visitDirectory)) {
+                yield return file;
+            }
         }
     }
 
-    private static string? FindTree(string extracted, string name, string[] extensions) {
-        string? nearest = Directory.EnumerateDirectories(extracted, name, SearchOption.AllDirectories)
+    private static string? FindTree(
+        IReadOnlyList<string> directories, IReadOnlyList<string> files, string name, string[] extensions) {
+        string? nearest = directories.Where(directory =>
+                Path.GetFileName(directory).Equals(name, StringComparison.OrdinalIgnoreCase))
             .MinBy(directory => directory.Length);
         if (nearest != null)
             return nearest;
 
-        string[] candidates = EnumerateFiles(extracted)
-            .Where(value => extensions.Contains(Path.GetExtension(value)
-                .ToLowerInvariant()))
-            .ToArray();
-        if (candidates.Length == 0)
-            return null;
+        string? common = null;
+        foreach (string file in files) {
+            if (!extensions.Contains(Path.GetExtension(file), StringComparer.OrdinalIgnoreCase))
+                continue;
 
-        string common = Path.GetDirectoryName(candidates[0])!;
-        while (!candidates.All(value => value.StartsWith(
-                common.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar,
-                StringComparison.OrdinalIgnoreCase))) {
-            common = Path.GetDirectoryName(common)!;
+            common ??= Path.GetDirectoryName(file)!;
+            while (!IsInside(file, common)) {
+                common = Path.GetDirectoryName(common)!;
+            }
         }
 
         return common;
+    }
+
+    private static bool IsInside(string file, string directory) {
+        ReadOnlySpan<char> prefix = directory.AsSpan().TrimEnd(Path.DirectorySeparatorChar);
+        return file.Length > prefix.Length && file[prefix.Length] == Path.DirectorySeparatorChar
+            && file.AsSpan().StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
     }
 
     public static InstalledPackage InstallExtracted(
@@ -122,11 +193,19 @@ public static class ShaderFiles {
             }
         }
 
-        string? shaderSource = FindTree(extracted, "Shaders", [".fx", ".fxh"]);
-        string? textureSource = FindTree(extracted, "Textures", textureTypes);
-        if (shaderSource == null && textureSource == null)
-            throw new InvalidDataException("No shaders or textures were found in " + package.Name);
+        var directories = new List<string>();
+        var files = new List<string>();
+        foreach (string file in EnumerateFiles(extracted, directory => {
+            cancellationToken.ThrowIfCancellationRequested();
+            directories.Add(directory);
+        })) {
+            cancellationToken.ThrowIfCancellationRequested();
+            files.Add(file);
+        }
 
+        string? shaderSource = FindTree(directories, files, "Shaders", fallbackShaderTypes);
+        string? textureSource = FindTree(directories, files, "Textures", textureTypes);
+        var denied = package.DeniedEffects.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var installed = new InstalledPackage {
             Id = package.Id,
             Name = package.Name,
@@ -134,17 +213,17 @@ public static class ShaderFiles {
             DownloadUrl = package.DownloadUrl,
             Updated = DateTimeOffset.UtcNow
         };
-        foreach ((string? kind, string? source, string? target, string[]? extensions) in new[] {
+        foreach ((string kind, string? source, string target, string[] extensions) in new[] {
             ("shaders", shaderSource, shaderTarget, shaderTypes),
             ("textures", textureSource, textureTarget, textureTypes)
         }) {
             if (source == null)
                 continue;
 
-            foreach (string file in EnumerateFiles(source)) {
+            foreach (string file in files) {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!extensions.Contains(Path.GetExtension(file).ToLowerInvariant())
-                    || package.DeniedEffects.Contains(Path.GetFileName(file), StringComparer.OrdinalIgnoreCase))
+                if (!IsInside(file, source) || !extensions.Contains(Path.GetExtension(file), StringComparer.OrdinalIgnoreCase)
+                    || denied.Contains(Path.GetFileName(file)))
                     continue;
 
                 string relative = Path.GetRelativePath(source, file);
@@ -157,12 +236,15 @@ public static class ShaderFiles {
         if (!installed.Files.Keys.Any(IsPayload))
             throw new InvalidDataException("No supported shaders or textures remain in " + package.Name);
 
-        foreach (string notice in EnumerateFiles(extracted)
-            .Where(file => IsNotice(Path.GetRelativePath(extracted, file)))) {
+        foreach (string file in files) {
             cancellationToken.ThrowIfCancellationRequested();
-            string relative = "_notices/" + Path.GetRelativePath(extracted, notice).Replace('\\', '/');
+            string path = Path.GetRelativePath(extracted, file);
+            if (!IsNotice(path))
+                continue;
+
+            string relative = "_notices/" + path.Replace('\\', '/');
             string destination = LocalFiles.Contained(shaderTarget, relative);
-            CopyPackageFile(notice, destination, "shaders/" + relative, previous, installed, transaction, cancellationToken);
+            CopyPackageFile(file, destination, "shaders/" + relative, previous, installed, transaction, cancellationToken);
         }
 
         if (previous != null) {
@@ -193,13 +275,13 @@ public static class ShaderFiles {
         if (installed.Files.ContainsKey(key))
             throw new InvalidDataException("Multiple package files target the same shader path: " + destination);
 
-        string? expected = previous != null && previous.Files.TryGetValue(key, out string? hash) ? hash : null;
-        string sourceHash = LocalFiles.Hash(source, cancellationToken);
-        if (!transaction.CopyIfUnchanged(source, destination, expected, cancellationToken)
-            || !string.Equals(LocalFiles.Hash(destination, cancellationToken), sourceHash, StringComparison.OrdinalIgnoreCase))
-            throw new IOException("A shader file changed while it was being updated: " + destination);
+        LocalFiles.CheckParents(source);
+        if (LocalFiles.Link(source) != null)
+            throw new IOException("Unexpected file link: " + source);
 
-        installed.Files[key] = sourceHash;
+        string? expected = previous != null && previous.Files.TryGetValue(key, out string? hash) ? hash : null;
+        installed.Files[key] = transaction.CopyValidated(source, destination, expected, cancellationToken)
+            ?? throw new IOException("A shader file changed while it was being updated: " + destination);
     }
 
     private static bool IsPayload(string key) {
@@ -216,9 +298,7 @@ public static class ShaderFiles {
         if (extension is not ("" or ".txt" or ".md" or ".rst" or ".html" or ".spdx"))
             return false;
         string name = Path.GetFileNameWithoutExtension(path).ToUpperInvariant();
-        return new[]
-            { "LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE", "AUTHORS", "CREDITS", "UNLICENSE", "README" }
-            .Any(prefix => name == prefix || name.StartsWith(prefix + "-") || name.StartsWith(prefix + "_"))
+        return noticeNames.Any(prefix => name == prefix || name.StartsWith(prefix + "-") || name.StartsWith(prefix + "_"))
             || path.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
                 .Any(part => part.Equals("licenses", StringComparison.OrdinalIgnoreCase)
                     || part.Equals("licences", StringComparison.OrdinalIgnoreCase));
@@ -233,6 +313,12 @@ public static class ShaderFiles {
             .Select(group => $"{group.Key}: {string.Join(", ", group.Select(effect => effect.Package))}")
             .ToList();
     }
+}
+
+internal sealed class ShaderInventory {
+    public Dictionary<string, bool> Completeness { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public HashSet<string> InstalledEffects { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public string? EffectWarning { get; set; }
 }
 
 public sealed class InstalledPackage {

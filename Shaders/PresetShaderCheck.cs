@@ -5,20 +5,30 @@ public static class PresetShaderCheck {
         var effects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (InstalledPackage package in state.Packages) {
             cancellationToken.ThrowIfCancellationRequested();
-            string directory = ShaderFiles.PackageDirectory(state.Paths.Shaders, package.Id);
-
-            foreach (string key in package.Files.Keys) {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!key.StartsWith("shaders/", StringComparison.OrdinalIgnoreCase) || !IsEffect(key))
-                    continue;
-
-                string path = LocalFiles.Contained(directory, key["shaders/".Length..]);
-                if (File.Exists(path))
-                    effects.Add(Path.GetFileName(path));
-            }
+            AddInstalledEffects(package, state.Paths, effects, cancellationToken, observed: null);
         }
 
         return effects;
+    }
+
+    internal static void AddInstalledEffects(
+        InstalledPackage package,
+        CentralPaths paths,
+        HashSet<string> effects,
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<string, bool>? observed) {
+        string directory = ShaderFiles.PackageDirectory(paths.Shaders, package.Id);
+        foreach (string key in package.Files.Keys) {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!key.StartsWith("shaders/", StringComparison.OrdinalIgnoreCase) || !IsEffect(key))
+                continue;
+
+            // An existing linked effect can load even though the managed package is incomplete.
+            if (observed?.TryGetValue(key, out bool exists) != true)
+                exists = File.Exists(LocalFiles.Contained(directory, key["shaders/".Length..]));
+            if (exists)
+                effects.Add(Path.GetFileName(key));
+        }
     }
 
     public static IReadOnlyDictionary<string, string> PackageSources(
@@ -33,16 +43,17 @@ public static class PresetShaderCheck {
             foreach (string key in package.Files.Keys) {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (key.StartsWith("shaders/", StringComparison.OrdinalIgnoreCase))
-                    Add(key, package.Id, package.Name, package.Repository, recorded: true);
+                    Add(EffectName(key), package.Id, package.Name, package.Repository, recorded: true);
             }
         }
 
         foreach (ShaderPackage package in catalog) {
             cancellationToken.ThrowIfCancellationRequested();
             var denied = package.DeniedEffects.Select(EffectName).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (string effect in package.EffectFiles) {
+            foreach (string path in package.EffectFiles) {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!denied.Contains(EffectName(effect)))
+                string effect = EffectName(path);
+                if (!denied.Contains(effect))
                     Add(effect, package.Id, package.Name, package.Repository, recorded: false);
             }
         }
@@ -72,8 +83,7 @@ public static class PresetShaderCheck {
 
         return descriptions;
 
-        void Add(string path, string id, string name, string repository, bool recorded) {
-            string effect = EffectName(path);
+        void Add(string effect, string id, string name, string repository, bool recorded) {
             if (!IsEffect(effect))
                 return;
 
@@ -87,8 +97,8 @@ public static class PresetShaderCheck {
                 sources.Add(effect, packages);
             }
 
-            if (!packages.TryGetValue(identity, out var existing) || (recorded && !existing.Recorded))
-                packages[identity] = (packageName, recorded);
+            // Installed records are added first, so catalog entries cannot replace them.
+            packages.TryAdd(identity, (packageName, recorded));
         }
     }
 
@@ -107,24 +117,25 @@ public static class PresetShaderCheck {
         }
 
         var preset = new IniDocument(File.ReadAllText(presetPath));
-        string[] techniques = IniDocument.Split(preset.Get("", "Techniques"))
-            .Select(technique => technique.Trim())
-            .Where(technique => technique.Length > 0)
-            .ToArray();
-        string[] unknown = techniques.Where(technique => {
-            int at = technique.IndexOf('@');
-            return at <= 0 || !IsEffect(technique[(at + 1)..]);
-        })
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        string[] missing = techniques.Where(technique => !unknown.Contains(technique, StringComparer.OrdinalIgnoreCase))
-            .Select(technique => technique[(technique.IndexOf('@') + 1)..])
-            .Where(effect => !installedEffects.Contains(effect))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(effect => effect, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+        var missing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var unknown = new List<string>();
+        foreach (string entry in IniDocument.Split(preset.Get("", "Techniques"))) {
+            string technique = entry.Trim();
+            if (technique.Length == 0)
+                continue;
 
-        return (ExcludeGameLocalEffects(game, config, missing, cancellationToken), unknown);
+            int at = technique.IndexOf('@');
+            string effect = technique[(at + 1)..];
+            if (at <= 0 || !IsEffect(effect)) {
+                unknown.Add(technique);
+            } else if (!installedEffects.Contains(effect)) {
+                missing.Add(effect);
+            }
+        }
+
+        string[] unresolved = ExcludeGameLocalEffects(game, config,
+            missing.Order(StringComparer.OrdinalIgnoreCase).ToArray(), cancellationToken);
+        return (unresolved, unknown.Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
     }
 
     private static string[] ExcludeGameLocalEffects(
@@ -203,7 +214,7 @@ public static class PresetShaderCheck {
 
                 bool available;
                 try {
-                    available = GameFiles.HasFileTarget(file);
+                    available = new GameFileInspection(file).HasFileTarget;
                 } catch (Exception error) when (error is IOException or UnauthorizedAccessException or
                     System.Security.SecurityException) {
                     continue;

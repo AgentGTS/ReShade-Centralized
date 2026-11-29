@@ -10,19 +10,15 @@ internal static class Program {
         AppDomain.CurrentDomain.UnhandledException += (_, eventArgs) => FatalErrors.Terminate(
             eventArgs.ExceptionObject as Exception ?? new Exception("An unhandled runtime failure occurred."));
 
-        try {
-            ApplicationConfiguration.Initialize();
-            Application.SetColorMode(SystemInformation.HighContrast ? SystemColorMode.Classic : SystemColorMode.Dark);
-            using var instance = new Mutex(true, "Local\\ReShadeCentralized.Manager", out bool first);
+        ApplicationConfiguration.Initialize();
+        Application.SetColorMode(SystemInformation.HighContrast ? SystemColorMode.Classic : SystemColorMode.Dark);
+        using var instance = new Mutex(true, "Local\\ReShadeCentralized.Manager", out bool first);
 
-            if (!first) {
-                MessageBox.Show("ReShade Centralized is already running.");
-                return;
-            }
-
-            Application.Run(new MainForm(AppContext.BaseDirectory));
-        } catch (Exception error) {
-            FatalErrors.Terminate(error);
+        if (!first) {
+            MessageBox.Show("ReShade Centralized is already running.");
+            return;
         }
+
+        Application.Run(new MainForm(AppContext.BaseDirectory));
     }
 }

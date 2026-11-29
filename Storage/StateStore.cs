@@ -41,8 +41,7 @@ public sealed class StateStore {
             return;
 
         SelectDirectory(null);
-        CheckPointer(pointer);
-        if (!File.Exists(pointer))
+        if (!RegularFileExists(pointer))
             return;
 
         using var stream = new FileStream(pointer, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -68,13 +67,10 @@ public sealed class StateStore {
         if (directory.StartsWith(@"\\?\", StringComparison.Ordinal)
             || directory.StartsWith(@"\\.\", StringComparison.Ordinal))
             throw new InvalidDataException("Device paths cannot be used for central storage.");
-        string suppliedRoot = Path.GetPathRoot(directory)!;
-        LocalFiles.Contained(suppliedRoot, directory[suppliedRoot.Length..]);
-        string path = Path.GetFullPath(directory);
-        string filesystemRoot = Path.GetPathRoot(path)!;
+        string filesystemRoot = Path.GetPathRoot(directory)!;
+        string path = LocalFiles.Contained(filesystemRoot, directory[filesystemRoot.Length..]);
         if (LocalFiles.Same(path, filesystemRoot))
             throw new InvalidDataException("Choose a central storage folder below the drive or share root.");
-        LocalFiles.Contained(filesystemRoot, Path.GetRelativePath(filesystemRoot, path));
 
         if (applicationDirectory != null
             && (LocalFiles.Same(path, applicationDirectory)
@@ -94,7 +90,7 @@ public sealed class StateStore {
         if (PointerPath is not { } pointer)
             return;
 
-        CheckPointer(pointer);
+        RegularFileExists(pointer);
         Directory.CreateDirectory(applicationDirectory!);
         string temporary = pointer + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try {
@@ -104,7 +100,7 @@ public sealed class StateStore {
                 writer.Flush();
                 stream.Flush(flushToDisk: true);
             }
-            CheckPointer(pointer);
+            RegularFileExists(pointer);
             LocalFiles.AtomicMove(temporary, pointer);
         } finally {
             LocalFiles.CheckParents(temporary);
@@ -113,11 +109,11 @@ public sealed class StateStore {
         }
     }
 
-    public ManagerState? Load() => Load(out _);
+    public ManagerState? Load() => Load(out _, out _);
 
-    internal ManagerState? Load(out IReadOnlyList<string> repairs) {
+    internal ManagerState? Load(out IReadOnlyList<string> repairs, out byte[] originalContents) {
         try {
-            return LoadState(out repairs);
+            return LoadState(out repairs, out originalContents);
         } catch (Exception error) when (error is InvalidDataException or JsonException) {
             throw new InvalidDataException(error.Message + "\n\nExisting files were kept at:\n" + DirectoryPath +
                 "\nBack up this folder, including Recovery-v2, before repairing its settings. " +
@@ -126,23 +122,19 @@ public sealed class StateStore {
         }
     }
 
-    private ManagerState? LoadState(out IReadOnlyList<string> repairs) {
-        if (!IsSelected || !LocalFiles.Exists(StatePath)) {
+    private ManagerState? LoadState(out IReadOnlyList<string> repairs, out byte[] originalContents) {
+        if (!IsSelected || !RegularFileExists(StatePath)) {
             repairs = [];
+            originalContents = [];
             loadedStateHash = null;
             return null;
         }
 
-        if (LocalFiles.Link(StatePath) != null)
-            throw new InvalidDataException("Central storage state must not be a link: " + StatePath);
-
-        CheckRegularFile(StatePath);
-
         using var stream = new FileStream(StatePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        byte[] bytes = ReadLimitedFile(stream, 64 * 1024 * 1024,
+        originalContents = ReadLimitedFile(stream, 64 * 1024 * 1024,
             "Central storage settings exceed the 64 MB safety limit.");
         ManagerState state = StateMigration.Read(
-            ConfigurationService.ReadConfigurationText(bytes), DirectoryPath, out repairs);
+            ConfigurationService.ReadConfigurationText(originalContents), DirectoryPath, out repairs);
 
         if (state.VulkanLayerDirectory != null
             && !LocalFiles.Same(state.VulkanLayerDirectory, Path.Combine(DirectoryPath, "Vulkan"))) {
@@ -150,23 +142,18 @@ public sealed class StateStore {
                 "central storage. Unregister games with the previous build before setting up again.");
         }
 
-        loadedStateHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+        loadedStateHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(originalContents));
         return state;
     }
 
     public string Save(
         ManagerState state,
         FileTransaction transaction) {
-        LocalFiles.CheckParents(StatePath);
-        CheckRegularFile(StatePath);
-        if (LocalFiles.Link(StatePath) != null)
-            throw new IOException("Central storage state must not be a link: " + StatePath);
-        string text = JsonSerializer.Serialize(state, ManagerState.Json);
-        if (!transaction.WriteTextIfUnchanged(StatePath, loadedStateHash, text)) {
+        RegularFileExists(StatePath);
+        byte[] contents = JsonSerializer.SerializeToUtf8Bytes(state, ManagerState.Json);
+        return transaction.WriteBytesIfUnchanged(StatePath, loadedStateHash, contents) ??
             throw new IOException("Central storage settings changed outside the app. They were preserved. " +
                 "Back up the settings and restart the app before retrying: " + StatePath);
-        }
-        return LocalFiles.HashText(text);
     }
 
     internal void AcceptSavedState(string hash) => loadedStateHash = hash;
@@ -180,18 +167,14 @@ public sealed class StateStore {
         return bytes;
     }
 
-    private static void CheckPointer(string path) {
+    private static bool RegularFileExists(string path) {
         LocalFiles.CheckParents(path);
-        CheckRegularFile(path);
-        if (LocalFiles.Link(path) != null)
-            throw new IOException("The central storage pointer must not be a link: " + path);
-    }
-
-    private static void CheckRegularFile(string path) {
         try {
             if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
                 throw new IOException("A storage settings or pointer file must be a regular file: " + path);
+            return true;
         } catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+            return false;
         }
     }
 }

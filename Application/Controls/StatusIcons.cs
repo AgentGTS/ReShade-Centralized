@@ -60,37 +60,7 @@ internal sealed class ApiCheckIcon : Control {
 
     protected override void OnPaint(PaintEventArgs e) {
         base.OnPaint(e);
-        if (state == ApiCheckState.Warning) {
-            WarningIcon.Draw(e.Graphics, ClientRectangle, ForeColor);
-            return;
-        }
-
-        float scale = Math.Min(ClientSize.Width, ClientSize.Height) / 16f;
-        if (scale <= 0)
-            return;
-
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        e.Graphics.TranslateTransform((Width - (16 * scale)) / 2, (Height - (16 * scale)) / 2);
-        e.Graphics.ScaleTransform(scale, scale);
-        using var pen = new Pen(ForeColor, 1.5f) {
-            StartCap = LineCap.Round,
-            EndCap = LineCap.Round,
-            LineJoin = LineJoin.Round
-        };
-        using var fill = new SolidBrush(ForeColor);
-        switch (state) {
-            case ApiCheckState.Ready:
-                e.Graphics.FillEllipse(fill, 6, 6, 4, 4);
-                break;
-            case ApiCheckState.Checking:
-                e.Graphics.DrawArc(pen, 2, 2, 12, 12, angle, 250);
-                break;
-            case ApiCheckState.Detected:
-                e.Graphics.DrawEllipse(pen, 1.5f, 1.5f, 13, 13);
-                e.Graphics.FillEllipse(fill, 7.2f, 4, 1.6f, 1.6f);
-                e.Graphics.DrawLine(pen, 8, 7, 8, 11.5f);
-                break;
-        }
+        StatusIcon.Draw(e.Graphics, ClientRectangle, ForeColor, state, angle);
     }
 
     protected override void Dispose(bool disposing) {
@@ -101,7 +71,14 @@ internal sealed class ApiCheckIcon : Control {
 }
 
 internal static class WarningIcon {
-    public static void Draw(Graphics graphics, Rectangle bounds, Color color) {
+    public static void Draw(Graphics graphics, Rectangle bounds, Color color) =>
+        StatusIcon.Draw(graphics, bounds, color, ApiCheckState.Warning);
+}
+
+internal static class StatusIcon {
+    private static readonly PointF[] triangle = [new(8, 1.5f), new(14.5f, 13.5f), new(1.5f, 13.5f)];
+
+    public static void Draw(Graphics graphics, Rectangle bounds, Color color, ApiCheckState state, int angle = 0) {
         float scale = Math.Min(bounds.Width, bounds.Height) / 16f;
         if (scale <= 0)
             return;
@@ -119,11 +96,24 @@ internal static class WarningIcon {
                 LineJoin = LineJoin.Round
             };
             using var fill = new SolidBrush(color);
-
-            PointF[] triangle = [new(8, 1.5f), new(14.5f, 13.5f), new(1.5f, 13.5f)];
-            graphics.DrawPolygon(pen, triangle);
-            graphics.DrawLine(pen, 8, 5.5f, 8, 8.5f);
-            graphics.FillEllipse(fill, 7.2f, 10.5f, 1.6f, 1.6f);
+            switch (state) {
+                case ApiCheckState.Ready:
+                    graphics.FillEllipse(fill, 6, 6, 4, 4);
+                    break;
+                case ApiCheckState.Checking:
+                    graphics.DrawArc(pen, 2, 2, 12, 12, angle, 250);
+                    break;
+                case ApiCheckState.Detected:
+                    graphics.DrawEllipse(pen, 1.5f, 1.5f, 13, 13);
+                    graphics.FillEllipse(fill, 7.2f, 4, 1.6f, 1.6f);
+                    graphics.DrawLine(pen, 8, 7, 8, 11.5f);
+                    break;
+                case ApiCheckState.Warning:
+                    graphics.DrawPolygon(pen, triangle);
+                    graphics.DrawLine(pen, 8, 5.5f, 8, 8.5f);
+                    graphics.FillEllipse(fill, 7.2f, 10.5f, 1.6f, 1.6f);
+                    break;
+            }
         } finally {
             graphics.Restore(saved);
         }

@@ -6,6 +6,7 @@ public sealed partial class MainForm : Form {
     private static readonly string AppVersion =
         typeof(MainForm).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!
             .InformationalVersion.Split('+')[0];
+    private static readonly Font sectionTitleFont = new(DarkTheme.BodyFont, FontStyle.Bold);
 
     private readonly CentralStorage storage;
     private readonly Downloads downloads = new();
@@ -117,9 +118,8 @@ public sealed partial class MainForm : Form {
         BuildPackages();
         BuildSettings();
 
-        async void RefreshVulkanSettings(object? sender, EventArgs e) => await RefreshVulkanStatusAsync();
-        tabs.SelectedIndexChanged += RefreshVulkanSettings;
-        vulkanBuildSelector.SelectedIndexChanged += RefreshVulkanSettings;
+        tabs.SelectedIndexChanged += async (_, _) => await RefreshVulkanStatusAsync();
+        vulkanBuildSelector.SelectedIndexChanged += (_, _) => RefreshVulkanBuildStatus();
         TableLayoutPanel activity = CreatePage("Activity");
         activityLog.Font = DarkTheme.MonospaceFont;
         activityLog.WordWrap = false;
@@ -129,23 +129,7 @@ public sealed partial class MainForm : Form {
         BuildCredits();
         Shown += async (_, _) => await InitializeAsync();
 
-        FormClosing += (_, e) => {
-            if (!closeAfterOperation || operationCancellation != null)
-                shutdownDeadline.Request();
-
-            if (operationCancellation != null) {
-                e.Cancel = true;
-                closeAfterOperation = true;
-                Text = "Closing ReShade Centralized - close again to exit immediately";
-                SetStorageControlsLocked(true);
-                tabs.Enabled = false;
-                cancelButton.Enabled = false;
-                chooseStorageButton.Visible = false;
-                operationCancellation.Cancel();
-                storageLoading.Report(new("Closing; close again to exit immediately"));
-                WriteLog("Closing; close again to exit immediately. Waiting briefly for active work to stop.");
-            }
-        };
+        FormClosing += CloseWhenIdle;
         FormClosed += (_, _) => {
             Icon?.Dispose();
             storage.Dispose();
@@ -189,17 +173,11 @@ public sealed partial class MainForm : Form {
     }
 
     private void UpdateActionAvailability() {
-        if (IsDisposed || Disposing)
+        if (operationCancellation != null || IsDisposed || Disposing)
             return;
 
         foreach ((Button button, Func<bool> isAvailable) in actionAvailability) {
             button.Enabled = isAvailable();
-        }
-
-        if (applySelectionButton != null) {
-            bool updateOnly = selectedPackageIds.Count > 0 && storage.State != null
-                && selectedPackageIds.SetEquals(storage.State.Packages.Select(package => package.Id));
-            applySelectionButton.Text = updateOnly ? "Update selected" : "Apply selection";
         }
     }
 
@@ -249,7 +227,7 @@ public sealed partial class MainForm : Form {
         parent.Controls.Add(section, 0, parent.RowCount++);
         AddSectionRow(section, new Label {
             Text = title,
-            Font = new Font(DarkTheme.BodyFont, FontStyle.Bold),
+            Font = sectionTitleFont,
             AutoSize = true
         });
         return section;

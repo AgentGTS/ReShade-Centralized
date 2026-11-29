@@ -11,33 +11,41 @@ public sealed class ShaderCatalog(Downloads downloads, StateStore store) {
         url.TrimEnd('/').ToLowerInvariant().Replace("radegast-ffxiv/reshade-shaders", "radegast-ffxiv/warp-fx")
         .Replace("github.com/originalnicoder/", "github.com/originalnicodr/");
 
-    public static string PackageId(string repository) {
-        string canonical = CanonicalRepository(repository);
+    public static string PackageId(string repository) => PackageIdFor(CanonicalRepository(repository));
+
+    private static string PackageIdFor(string canonical) {
         string slug = Regex.Replace(new Uri(canonical).AbsolutePath.Trim('/'), "[^a-z0-9]+", "-");
         string repositoryHash = LocalFiles.HashText(canonical);
         return $"{slug}-{repositoryHash[..8].ToLowerInvariant()}";
     }
 
-    public static List<ShaderPackage> Parse(string text) {
+    public static List<ShaderPackage> Parse(string text) => Parse(text, uniqueRepositories: false);
+
+    private static List<ShaderPackage> Parse(string text, bool uniqueRepositories) {
         var document = new IniDocument(text);
         var packages = new List<ShaderPackage>();
-        foreach (string section in document.Sections) {
-            string repository = document.Get(section, "RepositoryUrl") ??
+        var seen = uniqueRepositories ? new HashSet<string>(StringComparer.Ordinal) : null;
+        foreach (IReadOnlyDictionary<string, string> section in document.ReadSections()) {
+            string repository = section.GetValueOrDefault("RepositoryUrl") ??
                 throw new InvalidDataException("Package repository URL is missing.");
             Downloads.Url(repository);
-            string download = document.Get(section, "DownloadUrl") ??
+            string download = section.GetValueOrDefault("DownloadUrl") ??
                 throw new InvalidDataException("Package download URL is missing.");
             Downloads.Url(download);
+            string canonical = CanonicalRepository(repository);
+            if (seen?.Add(canonical) == false)
+                continue;
+
             packages.Add(new() {
-                Id = PackageId(repository),
+                Id = PackageIdFor(canonical),
                 Repository = repository,
                 DownloadUrl = download,
-                Name = document.Get(section, "PackageName") ?? repository,
-                Description = document.Get(section, "PackageDescription") ?? "",
-                Required = document.Get(section, "Required") == "1",
-                Enabled = document.Get(section, "Enabled") == "1",
-                EffectFiles = IniDocument.Split(document.Get(section, "EffectFiles")),
-                DeniedEffects = IniDocument.Split(document.Get(section, "DenyEffectFiles"))
+                Name = section.GetValueOrDefault("PackageName") ?? repository,
+                Description = section.GetValueOrDefault("PackageDescription") ?? "",
+                Required = section.GetValueOrDefault("Required") == "1",
+                Enabled = section.GetValueOrDefault("Enabled") == "1",
+                EffectFiles = IniDocument.Split(section.GetValueOrDefault("EffectFiles")),
+                DeniedEffects = IniDocument.Split(section.GetValueOrDefault("DenyEffectFiles"))
             });
         }
 
@@ -85,9 +93,7 @@ public sealed class ShaderCatalog(Downloads downloads, StateStore store) {
     }
 
     private static List<ShaderPackage> ParseRequired(string text) {
-        List<ShaderPackage> packages = Parse(text)
-            .DistinctBy(package => CanonicalRepository(package.Repository))
-            .ToList();
+        List<ShaderPackage> packages = Parse(text, uniqueRepositories: true);
         return packages.Any(package => package.Required) ? packages :
             throw new InvalidDataException("Catalog is missing required standard effects.");
     }
@@ -115,10 +121,13 @@ internal static class CatalogCache {
     public static string? Read(string path, IProgress<string>? progress = null) {
         try {
             CheckPath(path);
-            if (File.Exists(path) && new FileInfo(path).Length > MaximumExistingCacheBytes)
+            var cache = new FileInfo(path);
+            if (!cache.Exists)
+                return null;
+            if (cache.Length > MaximumExistingCacheBytes)
                 throw new IOException("The catalog cache is too large to read safely.");
 
-            return File.Exists(path) ? File.ReadAllText(path) : null;
+            return File.ReadAllText(path);
         } catch (Exception error) when (error is IOException or UnauthorizedAccessException) {
             progress?.Report("Cannot read catalog cache: " + error.Message);
             return null;
@@ -135,7 +144,12 @@ internal static class CatalogCache {
         CancellationToken cancellationToken) {
         try {
             progress?.Report("Downloading " + Path.GetFileName(new Uri(url).LocalPath) + " from upstream...");
-            return await DownloadAsync(downloads, url, path, parse, progress, cancellationToken);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(20));
+            string text = await downloads.TextAsync(url, timeout.Token);
+            T catalog = parse(text);
+            await SaveAsync(path, text, parse, progress, cancellationToken);
+            return catalog;
         } catch (Exception error) when (fallback != null
             && (error is HttpRequestException or IOException or InvalidDataException or UnauthorizedAccessException
                     or ArgumentException or FormatException
@@ -145,17 +159,12 @@ internal static class CatalogCache {
         }
     }
 
-    private static async Task<T> DownloadAsync<T>(
-        Downloads downloads,
-        string url,
+    private static async Task SaveAsync<T>(
         string path,
+        string text,
         Func<string, T> parse,
         IProgress<string>? progress,
         CancellationToken cancellationToken) {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(20));
-        string text = await downloads.TextAsync(url, timeout.Token);
-        T catalog = parse(text);
         string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         bool created = false;
 
@@ -163,19 +172,23 @@ internal static class CatalogCache {
             cancellationToken.ThrowIfCancellationRequested();
             CheckPath(path);
             byte[]? previous = null;
-            if (File.Exists(path)) {
-                if (new FileInfo(path).Length > MaximumExistingCacheBytes) {
+            var cache = new FileInfo(path);
+            if (cache.Exists) {
+                if (cache.Length > MaximumExistingCacheBytes) {
                     progress?.Report("Preserved an oversized catalog cache; refreshed data is available for this session: " + path);
-                    return catalog;
+                    return;
                 }
 
                 previous = await File.ReadAllBytesAsync(path, cancellationToken);
                 try {
                     using var reader = new StreamReader(new MemoryStream(previous));
-                    _ = parse(await reader.ReadToEndAsync(cancellationToken));
+                    string previousText = await reader.ReadToEndAsync(cancellationToken);
+                    if (previousText == text)
+                        return;
+                    _ = parse(previousText);
                 } catch (Exception error) when (error is InvalidDataException or ArgumentException or FormatException) {
                     progress?.Report("Preserved an unrecognized catalog cache; refreshed data is available for this session: " + path);
-                    return catalog;
+                    return;
                 }
             }
 
@@ -194,11 +207,12 @@ internal static class CatalogCache {
                 || new FileInfo(path).Length > MaximumExistingCacheBytes
                 || !Enumerable.SequenceEqual(previous, await File.ReadAllBytesAsync(path, cancellationToken)))) {
                 progress?.Report("Preserved a catalog cache that changed during refresh: " + path);
-                return catalog;
+                return;
             }
 
             cancellationToken.ThrowIfCancellationRequested();
             File.Move(temporary, path, overwrite: previous != null);
+            created = false;
         } catch (Exception error) when (error is IOException or UnauthorizedAccessException) {
             progress?.Report("Could not save the shader catalog cache; refreshed data is available for this session. " +
                 error.Message);
@@ -213,8 +227,6 @@ internal static class CatalogCache {
                 }
             }
         }
-
-        return catalog;
     }
 
     private static void CheckPath(string path) {

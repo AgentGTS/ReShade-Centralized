@@ -38,11 +38,16 @@ public sealed partial class MainForm {
 
         gamesGrid.SelectionChanged += (_, _) => UpdateActionAvailability();
         gamesGrid.DataBindingComplete += (_, _) => UpdateActionAvailability();
-        Activated += async (_, _) => await RefreshGameWarningsAsync();
+        Activated += async (_, _) => {
+            if (tabs.SelectedIndex == 0)
+                await RefreshGameWarningsAsync();
+        };
         FormClosed += (_, _) => gameWarningRefreshCancellation?.Cancel();
         tabs.SelectedIndexChanged += async (_, _) => {
             if (tabs.SelectedIndex == 0)
                 await RefreshGameWarningsAsync();
+            else
+                gameWarningRefreshCancellation?.Cancel();
         };
 
         layout.Controls.Add(commands, 0, 0);
@@ -177,19 +182,31 @@ public sealed partial class MainForm {
         ManagerState? state,
         CancellationToken cancellationToken,
         IProgress<StorageLoadProgress>? progress,
-        IReadOnlyList<ShaderPackage> packages) {
-        var reportWatch = Stopwatch.StartNew();
-        int gameCount = state?.Games.Count ?? 0;
-        var games = new List<GameDisplayRow>(gameCount);
-        progress?.Report(new("Checking games", 0, gameCount));
-        IReadOnlySet<string> installedEffects = new HashSet<string>();
-        IReadOnlyDictionary<string, string> packageSources = new Dictionary<string, string>();
-        string? shaderInspectionError = null;
+        IReadOnlyList<ShaderPackage> packages) =>
+        PrepareGamesWithInventory(state, cancellationToken, progress, packages, inventory: null).Rows;
 
-        if (gameCount > 0) {
+    private static (List<GameDisplayRow> Rows, IReadOnlyDictionary<string, string>? PackageSources)
+        PrepareGamesWithInventory(
+        ManagerState? state,
+        CancellationToken cancellationToken,
+        IProgress<StorageLoadProgress>? progress,
+        IReadOnlyList<ShaderPackage> packages,
+        ShaderInventory? inventory,
+        IReadOnlyDictionary<string, string>? knownSources = null) {
+        int gameCount = state?.Games.Count ?? 0;
+        progress?.Report(new("Checking games", 0, gameCount));
+        if (state == null || gameCount == 0)
+            return ([], null);
+
+        var reportWatch = progress == null ? null : Stopwatch.StartNew();
+        var games = new List<GameDisplayRow>(gameCount);
+        IReadOnlySet<string>? installedEffects = inventory?.InstalledEffects;
+        IReadOnlyDictionary<string, string>? packageSources = knownSources;
+        string? shaderInspectionError = inventory?.EffectWarning;
+        if (shaderInspectionError == null) {
             try {
-                installedEffects = PresetShaderCheck.InstalledEffects(state!, cancellationToken);
-                packageSources = PresetShaderCheck.PackageSources(state!, packages, cancellationToken);
+                installedEffects ??= PresetShaderCheck.InstalledEffects(state, cancellationToken);
+                packageSources ??= PresetShaderCheck.PackageSources(state, packages, cancellationToken);
             } catch (Exception error) when (
                 error is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException or
                 NotSupportedException or System.Security.SecurityException) {
@@ -197,42 +214,45 @@ public sealed partial class MainForm {
             }
         }
 
-        foreach (GameProfile game in state?.Games ?? []) {
+        var availableTargets = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        foreach (GameProfile game in state.Games) {
             cancellationToken.ThrowIfCancellationRequested();
             games.Add(new(
                 game.Id,
-                InstallationInspection.GetInstallationWarning(game),
+                InstallationInspection.GetInstallationWarning(game, availableTargets),
                 shaderInspectionError ?? PresetShaderCheck.GetWarning(
-                    game, installedEffects, packageSources, cancellationToken),
+                    game, installedEffects!, packageSources!, cancellationToken),
                 Path.GetFileName(game.Executable),
                 game.Api == RenderApi.DXGI ? "DXGI" : DisplayNames.For(game.Api),
                 game.Build == RuntimeBuild.FullAddon ? "Standard + add-on" : DisplayNames.For(game.Build),
                 game.Architecture == CpuArchitecture.X86 ? "32-bit" : "64-bit",
                 game.Executable));
 
-            if (reportWatch.ElapsedMilliseconds >= 100 || games.Count == gameCount) {
+            if (reportWatch != null && (reportWatch.ElapsedMilliseconds >= 100 || games.Count == gameCount)) {
                 progress?.Report(new("Checking games", games.Count, gameCount));
                 reportWatch.Restart();
             }
         }
 
-        return games;
+        return (games, packageSources);
     }
 
     private async Task RefreshGameWarningsAsync() {
         ViewPresentation? current = presentation;
         if (operationCancellation != null || storageLoadFailed || closeAfterOperation
-            || current?.State == null || IsDisposed || Disposing)
+            || current?.State is not { Games.Count: > 0 } state || IsDisposed || Disposing)
             return;
 
         gameWarningRefreshCancellation?.Cancel();
         using var cancellation = new CancellationTokenSource();
         gameWarningRefreshCancellation = cancellation;
         List<ShaderPackage> currentCatalog = catalog;
+        IReadOnlyDictionary<string, string>? knownSources = current.PackageSourcesFor(currentCatalog);
 
         try {
-            List<GameDisplayRow> checkedGames = await Task.Run(
-                () => PrepareGames(current.State, cancellation.Token, null, currentCatalog),
+            Dictionary<string, GameDisplayRow> warnings = await Task.Run(
+                () => PrepareGamesWithInventory(state, cancellation.Token, null, currentCatalog,
+                    inventory: null, knownSources).Rows.ToDictionary(game => game.Id),
                 cancellation.Token);
 
             if (cancellation.IsCancellationRequested || IsDisposed || Disposing || closeAfterOperation
@@ -241,11 +261,10 @@ public sealed partial class MainForm {
                 || !ReferenceEquals(catalog, currentCatalog))
                 return;
 
-            var warnings = checkedGames.ToDictionary(game => game.Id);
             foreach (DataGridViewRow row in gamesGrid.Rows) {
                 if (row.Cells["Id"].Value is string id && warnings.TryGetValue(id, out GameDisplayRow? game)) {
-                    row.Cells["InstallationWarning"].Value = game.InstallationWarning;
-                    row.Cells["ShaderWarning"].Value = game.ShaderWarning;
+                    UpdateWarning(row.Cells["InstallationWarning"], game.InstallationWarning);
+                    UpdateWarning(row.Cells["ShaderWarning"], game.ShaderWarning);
                 }
             }
         } catch (OperationCanceledException) when (cancellation.IsCancellationRequested) {
@@ -254,6 +273,11 @@ public sealed partial class MainForm {
         } finally {
             if (ReferenceEquals(gameWarningRefreshCancellation, cancellation))
                 gameWarningRefreshCancellation = null;
+        }
+
+        static void UpdateWarning(DataGridViewCell cell, string? value) {
+            if (!Equals(cell.Value, value))
+                cell.Value = value;
         }
     }
 }

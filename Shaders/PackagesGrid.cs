@@ -3,6 +3,12 @@ namespace ReShadeCentralized;
 internal sealed class PackagesGrid : AppGrid {
     private bool refreshing;
     private string? previousSearch;
+    private static readonly string[] statusLabels =
+    [
+        "Not installed (will be added)",
+        "Installed (will be removed)",
+        "Incomplete (will be removed)"
+    ];
 
     public event Action<ShaderPackage, bool>? PackageChecked;
 
@@ -75,14 +81,8 @@ internal sealed class PackagesGrid : AppGrid {
         if (Columns["Status"] is not DataGridViewColumn status)
             return;
 
-        string[] statuses =
-        [
-            "Not installed (will be added)",
-            "Installed (will be removed)",
-            "Incomplete (will be removed)"
-        ];
         Font statusFont = DefaultCellStyle.Font ?? Font;
-        int textWidth = statuses.Max(text => TextRenderer.MeasureText(text, statusFont).Width);
+        int textWidth = statusLabels.Max(text => TextRenderer.MeasureText(text, statusFont).Width);
         status.Width = textWidth + DefaultCellStyle.Padding.Horizontal + LogicalToDeviceUnits(8);
     }
 
@@ -107,7 +107,7 @@ internal sealed class PackagesGrid : AppGrid {
         HashSet<string> selected,
         ManagerState? state,
         IReadOnlyDictionary<string, bool>? completeness) {
-        HashSet<string> needed = RequiredPackageIds(selected, packages);
+        HashSet<string> needed = ShaderDependencies.RequiredSelections(packages, selected);
         HashSet<string> installed = (state?.Packages ?? []).Select(package => package.Id)
             .ToHashSet(StringComparer.Ordinal);
         int checkColumn = Columns["Selected"]!.Index;
@@ -171,14 +171,16 @@ internal sealed class PackagesGrid : AppGrid {
                 ? "Unavailable from the loaded catalog. Keep it selected or uncheck it to remove."
                 : "";
             UpdateRow(row.Cells[checkColumn], status, selected.Contains(package.Id),
-                package.Required || needed.Contains(package.Id), package.InstalledOnly);
+                needed.Contains(package.Id), package.InstalledOnly);
         }
     }
 
     private static string? PackageId(DataGridViewRow row) => (row.Tag as ShaderPackage)?.Id;
 
-    public void SetChecks(HashSet<string> selected, IReadOnlyList<ShaderPackage> packages) {
-        HashSet<string> needed = RequiredPackageIds(selected, packages);
+    public void SetChecks(HashSet<string> selected, IReadOnlyList<ShaderPackage> packages) =>
+        SetChecksWithRequired(selected, ShaderDependencies.RequiredSelections(packages, selected));
+
+    public void SetChecksWithRequired(IReadOnlySet<string> selected, IReadOnlySet<string> needed) {
         int checkColumn = Columns["Selected"]!.Index;
         int statusColumn = Columns["Status"]!.Index;
         refreshing = true;
@@ -186,19 +188,12 @@ internal sealed class PackagesGrid : AppGrid {
             foreach (DataGridViewRow row in Rows) {
                 var package = (ShaderPackage)row.Tag!;
                 UpdateRow(row.Cells[checkColumn], row.Cells[statusColumn], selected.Contains(package.Id),
-                    package.Required || needed.Contains(package.Id), package.InstalledOnly);
+                    needed.Contains(package.Id), package.InstalledOnly);
             }
         } finally {
             refreshing = false;
         }
     }
-
-    private static HashSet<string> RequiredPackageIds(
-        HashSet<string> selected, IReadOnlyList<ShaderPackage> packages) => packages
-        .Where(package => selected.Contains(package.Id))
-        .SelectMany(package => ShaderDependencies.Dependencies(package, packages))
-        .Select(dependency => dependency.Id)
-        .ToHashSet(StringComparer.Ordinal);
 
     private static void UpdateRow(
         DataGridViewCell checkBox, DataGridViewCell status, bool isChecked, bool needed, bool installedOnly) {

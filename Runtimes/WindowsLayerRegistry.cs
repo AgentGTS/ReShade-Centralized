@@ -15,6 +15,10 @@ public interface ILayerRegistry {
 
 [SupportedOSPlatform("windows")]
 public sealed class WindowsLayerRegistry : ILayerRegistry {
+    private static readonly string[] Hives = ["HKLM", "HKCU"];
+    private static readonly string[] Views = Environment.Is64BitOperatingSystem ? ["64", "32"] : ["32"];
+    private static readonly string[] Kinds = ["Implicit", "Explicit"];
+
     private static string KeyPath(string kind) => @"SOFTWARE\Khronos\Vulkan\" + kind + "Layers";
 
     private static RegistryKey OpenBase(string hive, string view) =>
@@ -23,11 +27,10 @@ public sealed class WindowsLayerRegistry : ILayerRegistry {
             view == "32" ? RegistryView.Registry32 : RegistryView.Registry64);
 
     public IEnumerable<LayerRegistration> Enumerate() {
-        string[] views = Environment.Is64BitOperatingSystem ? ["64", "32"] : ["32"];
-        foreach (string hive in new[] { "HKLM", "HKCU" }) {
-            foreach (string view in views) {
-                foreach (string kind in new[] { "Implicit", "Explicit" }) {
-                    using RegistryKey root = OpenBase(hive, view);
+        foreach (string hive in Hives) {
+            foreach (string view in Views) {
+                using RegistryKey root = OpenBase(hive, view);
+                foreach (string kind in Kinds) {
                     using RegistryKey? key = root.OpenSubKey(KeyPath(kind));
                     foreach (string name in key?.GetValueNames() ?? []) {
                         yield return new(hive, view, name, kind);

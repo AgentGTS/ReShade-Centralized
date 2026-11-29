@@ -18,9 +18,10 @@ internal sealed class DarkComboBox : ComboBox {
     protected override void OnDrawItem(DrawItemEventArgs e) {
         bool selected = (e.State & DrawItemState.Selected) != 0;
         bool closed = (e.State & DrawItemState.ComboBoxEdit) != 0;
-        Color background = selected && !closed ? DarkTheme.Selection : DarkTheme.Input;
+        bool highlighted = selected && !closed;
+        Color background = highlighted ? DarkTheme.Selection : DarkTheme.Input;
         Color foreground = Enabled ? DarkTheme.Text : DarkTheme.Muted;
-        if (SystemInformation.HighContrast && selected && !closed)
+        if (highlighted && SystemInformation.HighContrast)
             foreground = SystemColors.HighlightText;
 
         using var fill = new SolidBrush(background);

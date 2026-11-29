@@ -57,9 +57,6 @@ internal static class DarkTheme {
                     page.BackColor = Surface;
                     page.ForeColor = Text;
                     break;
-                case FlatButton button:
-                    button.ApplyTheme();
-                    break;
                 case TextBox textBox:
                     textBox.BackColor = Input;
                     textBox.ForeColor = Text;
@@ -126,30 +123,32 @@ internal static class DarkTheme {
         if (selected) {
             int size = bounds.Width;
             using var tick = new Pen(locked ? Muted : OnAccent, strokeWidth);
-            graphics.DrawLines(
-                tick,
-                [
-                    new Point(bounds.Left + (size / 4), bounds.Top + (size / 2)),
-                    new Point(bounds.Left + ((size * 7) / 16), bounds.Top + ((size * 11) / 16)),
-                    new Point(bounds.Left + ((size * 3) / 4), bounds.Top + (size / 3))
-                ]);
+            ReadOnlySpan<Point> points = [
+                new(bounds.Left + (size / 4), bounds.Top + (size / 2)),
+                new(bounds.Left + ((size * 7) / 16), bounds.Top + ((size * 11) / 16)),
+                new(bounds.Left + ((size * 3) / 4), bounds.Top + (size / 3))
+            ];
+            graphics.DrawLines(tick, points);
         }
     }
 
     private static void ApplyWindowChrome(Form form) {
-        int darkMode = SystemInformation.HighContrast ? 0 : 1;
+        bool highContrast = SystemInformation.HighContrast;
+        int darkMode = highContrast ? 0 : 1;
         int squareCorners = 1;
         // Unsupported DWM attributes are ignored by older Windows versions.
         DwmSetWindowAttribute(form.Handle, ImmersiveDarkModeAttribute, ref darkMode, sizeof(int));
         DwmSetWindowAttribute(form.Handle, WindowCornerPreferenceAttribute, ref squareCorners, sizeof(int));
 
-        if (!SystemInformation.HighContrast) {
-            int captionColor = Background.R | (Background.G << 8) | (Background.B << 16);
-            int captionTextColor = Text.R | (Text.G << 8) | (Text.B << 16);
+        if (!highContrast) {
+            int captionColor = ToColorRef(Background);
+            int captionTextColor = ToColorRef(Text);
             DwmSetWindowAttribute(form.Handle, CaptionColorAttribute, ref captionColor, sizeof(int));
             DwmSetWindowAttribute(form.Handle, CaptionTextColorAttribute, ref captionTextColor, sizeof(int));
         }
     }
+
+    private static int ToColorRef(Color color) => color.R | (color.G << 8) | (color.B << 16);
 
     [DllImport("dwmapi.dll", ExactSpelling = true)]
     private static extern int DwmSetWindowAttribute(nint window, int attribute, ref int value, int size);

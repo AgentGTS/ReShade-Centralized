@@ -10,20 +10,40 @@ public sealed class IniDocument {
 
     public static IniDocument Read(string path) => new(File.Exists(path) ? File.ReadAllText(path) : "");
 
-    private static bool Section(string line, out string section) {
+    private static string? Section(string line) {
         line = line.Trim();
-        section = line.StartsWith('[') && line.EndsWith(']') ? line[1..^1].Trim() : "";
-        return line.StartsWith('[') && line.EndsWith(']');
+        return line.StartsWith('[') && line.EndsWith(']') ? line[1..^1].Trim() : null;
     }
 
-    public IEnumerable<string> Sections => lines
-        .Where(value => Section(value, out _))
-        .Select(value => value.Trim()[1..^1]);
+    internal IReadOnlyList<IReadOnlyDictionary<string, string>> ReadSections() {
+        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var sections = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase) {
+            [""] = values
+        };
+        var ordered = new List<IReadOnlyDictionary<string, string>>();
+        foreach (string line in lines) {
+            if (Section(line) is { } name) {
+                if (!sections.TryGetValue(name, out values)) {
+                    values = new(StringComparer.OrdinalIgnoreCase);
+                    sections.Add(name, values);
+                }
+
+                ordered.Add(values);
+                continue;
+            }
+
+            int equals = line.IndexOf('=');
+            if (equals >= 0)
+                values.TryAdd(line[..equals].Trim(), line[(equals + 1)..].Trim());
+        }
+
+        return ordered;
+    }
 
     public string? Get(string section, string key) {
         string current = "";
         foreach (string line in lines) {
-            if (Section(line, out string? name)) {
+            if (Section(line) is { } name) {
                 current = name;
                 continue;
             }
@@ -46,7 +66,7 @@ public sealed class IniDocument {
         int end = section.Length == 0 ? 0 : -1;
         var matches = new List<int>();
         for (int i = 0; i < lines.Count; i++) {
-            if (Section(lines[i], out string? name)) {
+            if (Section(lines[i]) is { } name) {
                 current = name;
                 if (current.Equals(section, StringComparison.OrdinalIgnoreCase))
                     lines[i] = "[" + section + "]";

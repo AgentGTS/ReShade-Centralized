@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -7,6 +8,9 @@ using Microsoft.Win32.SafeHandles;
 namespace ReShadeCentralized;
 
 public static class LocalFiles {
+    private static readonly SearchValues<char> InvalidFileNameCharacters =
+        SearchValues.Create(Path.GetInvalidFileNameChars());
+
     public static string HashText(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
     public static string Hash(string path) => Hash(path, CancellationToken.None);
@@ -27,24 +31,27 @@ public static class LocalFiles {
 
     public static bool Exists(string path) => File.Exists(path) || Link(path) != null;
 
-    public static bool Same(string firstPath, string secondPath) {
-        string normalizedFirst = Path.GetFullPath(firstPath).TrimEnd(Path.DirectorySeparatorChar);
-        string normalizedSecond = Path.GetFullPath(secondPath).TrimEnd(Path.DirectorySeparatorChar);
-        return normalizedFirst.Equals(normalizedSecond, StringComparison.OrdinalIgnoreCase);
-    }
+    public static bool Same(string firstPath, string secondPath) =>
+        StringComparer.OrdinalIgnoreCase.Equals(NormalizePath(firstPath), NormalizePath(secondPath));
+
+    internal static string NormalizePath(string path) => Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
 
     public static string Contained(string root, string relative) {
         if (Path.IsPathRooted(relative))
             throw new InvalidDataException("Absolute archive/file entry rejected.");
 
         foreach (string part in relative.Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries)) {
-            string device = part.Split('.')[0].TrimEnd(' ');
+            ReadOnlySpan<char> device = part.AsSpan();
+            int dot = device.IndexOf('.');
+            if (dot >= 0)
+                device = device[..dot];
+            device = device.TrimEnd(' ');
             bool numberedDevice = device.Length == 4
                 && (device.StartsWith("COM", StringComparison.OrdinalIgnoreCase)
                     || device.StartsWith("LPT", StringComparison.OrdinalIgnoreCase))
                 && (device[3] is >= '1' and <= '9' or '\u00b9' or '\u00b2' or '\u00b3');
             if (part is "." or ".." || part.EndsWith('.') || part.EndsWith(' ')
-                || part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
+                || part.AsSpan().ContainsAny(InvalidFileNameCharacters)
                 || numberedDevice || device.Equals("CON", StringComparison.OrdinalIgnoreCase)
                 || device.Equals("PRN", StringComparison.OrdinalIgnoreCase)
                 || device.Equals("AUX", StringComparison.OrdinalIgnoreCase)
@@ -109,24 +116,26 @@ public static class LocalFiles {
         uint size);
 
     internal static void AtomicMove(string source, string target) {
+        try {
+            MoveWithRetry(source, target, overwrite: true);
+        } catch (Exception error) when (error is IOException or UnauthorizedAccessException) {
+            throw new IOException("Could not replace " + target +
+                ". Close affected games and check write permissions.", error);
+        }
+    }
+
+    internal static void MoveWithRetry(string source, string target, bool overwrite) {
         // Virus scanners can briefly hold newly downloaded files and frequently written
         // journals. Bounded retries also leave genuinely locked game DLLs recoverable.
         for (int attempt = 0; ; attempt++) {
             try {
-                File.Move(source, target, true);
+                File.Move(source, target, overwrite);
                 return;
-            } catch (Exception e) when (e is IOException or UnauthorizedAccessException) {
-                int code = e.HResult & 0xffff;
-                if (attempt >= 5 || code is not (5 or 32 or 33)) {
-                    throw new IOException(
-                        "Could not replace " + target +
-                        ". Close affected games and check write permissions.",
-                        e);
-                }
-
+            } catch (Exception error) when (attempt < 5
+                && (error is IOException or UnauthorizedAccessException)
+                && (error.HResult & 0xffff) is 5 or 32 or 33) {
                 Thread.Sleep(25 << attempt);
             }
         }
     }
-
 }

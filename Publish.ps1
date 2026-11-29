@@ -3,7 +3,7 @@ $repo = $PSScriptRoot
 $release = Join-Path $repo 'release'
 $project = Join-Path $repo 'ReShade Centralized.csproj'
 
-dotnet restore $project -r win-x64 -p:SelfContained=true --nologo
+dotnet restore $project -p:SelfContained=true --nologo
 
 if ($LASTEXITCODE -ne 0) { throw 'Restore failed.' }
 
@@ -47,7 +47,7 @@ if (-not $dependencies) { throw 'No self-contained runtime license dependencies 
 $embeddedNotices = Join-Path $repo 'obj\ReleaseThirdPartyNotices.txt'
 [IO.File]::WriteAllText($embeddedNotices, [string]::Join("`n`n", $noticeParts))
 
-dotnet publish $project -c Release -r win-x64 --self-contained true --no-restore `
+dotnet publish $project -c Release --self-contained true --no-restore `
     -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true `
     -p:DebugType=None -p:DebugSymbols=false "-p:GeneratedThirdPartyNotices=$embeddedNotices" -o $release --nologo
 

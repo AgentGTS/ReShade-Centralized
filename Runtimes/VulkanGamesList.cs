@@ -1,7 +1,17 @@
 namespace ReShadeCentralized;
 
-internal sealed record VulkanGameEntry(string Executable, bool IsManaged) {
-    public override string ToString() => IsManaged ? $"{Executable} (Managed)" : Executable;
+internal sealed record VulkanGameEntry {
+    public string Executable { get; }
+    public bool IsManaged { get; }
+    private readonly string displayText;
+
+    public VulkanGameEntry(string executable, bool isManaged) {
+        Executable = executable;
+        IsManaged = isManaged;
+        displayText = isManaged ? $"{executable} (Managed)" : executable;
+    }
+
+    public override string ToString() => displayText;
 }
 
 internal sealed class VulkanGamesList : ListBox {
@@ -14,16 +24,8 @@ internal sealed class VulkanGamesList : ListBox {
 
     public void SetEntries(IEnumerable<VulkanGameEntry> entries) {
         VulkanGameEntry[] replacement = entries.ToArray();
-        int extent = replacement
-            .Select(entry => TextRenderer.MeasureText(entry.ToString(), Font).Width + LogicalToDeviceUnits(16))
-            .DefaultIfEmpty(0)
-            .Max();
-        if (Items.Cast<VulkanGameEntry>().SequenceEqual(replacement)) {
-            if (HorizontalExtent != extent)
-                HorizontalExtent = extent;
-
+        if (Items.Cast<VulkanGameEntry>().SequenceEqual(replacement))
             return;
-        }
 
         string? selected = (SelectedItem as VulkanGameEntry)?.Executable;
         int topIndex = TopIndex;
@@ -35,7 +37,7 @@ internal sealed class VulkanGamesList : ListBox {
             Items.Clear();
             Items.AddRange(replacement);
 
-            HorizontalExtent = extent;
+            UpdateHorizontalExtent();
             SelectedIndex = Array.FindIndex(replacement, entry =>
                 entry.Executable.Equals(selected, StringComparison.OrdinalIgnoreCase));
 
@@ -47,6 +49,26 @@ internal sealed class VulkanGamesList : ListBox {
         } finally {
             EndUpdate();
         }
+    }
+
+    protected override void OnFontChanged(EventArgs e) {
+        base.OnFontChanged(e);
+        UpdateHorizontalExtent();
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e) {
+        base.OnDpiChangedAfterParent(e);
+        UpdateHorizontalExtent();
+    }
+
+    private void UpdateHorizontalExtent() {
+        int padding = LogicalToDeviceUnits(16);
+        int extent = Items.Cast<VulkanGameEntry>()
+            .Select(entry => TextRenderer.MeasureText(entry.ToString(), Font).Width + padding)
+            .DefaultIfEmpty(0)
+            .Max();
+        if (HorizontalExtent != extent)
+            HorizontalExtent = extent;
     }
 
     protected override void OnDrawItem(DrawItemEventArgs e) {

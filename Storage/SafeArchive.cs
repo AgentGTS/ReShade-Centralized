@@ -1,5 +1,4 @@
 using System.IO.Compression;
-using System.Text.RegularExpressions;
 
 namespace ReShadeCentralized;
 
@@ -7,6 +6,7 @@ public static class SafeArchive {
     public const long MaximumInstallerBytes = 512L * 1024 * 1024;
     private const long MaximumExpandedBytes = 16L * 1024 * 1024 * 1024;
     private const long MaximumInstallerEntryBytes = 128L * 1024 * 1024;
+    private const int MaximumEntries = 100000;
 
     public static void Extract(
         string archivePath,
@@ -21,48 +21,46 @@ public static class SafeArchive {
         ZipArchive archive,
         string destination,
         CancellationToken cancellationToken = default) {
-        long expanded = 0;
+        if (archive.Entries.Count > MaximumEntries)
+            throw new InvalidDataException("Archive contains too many entries.");
+
+        long declaredBytes = 0;
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var entries = new List<(ZipArchiveEntry Entry, string Target)>(archive.Entries.Count);
 
         foreach (ZipArchiveEntry entry in archive.Entries) {
             cancellationToken.ThrowIfCancellationRequested();
-            string name = entry.FullName.Replace('\\', '/');
-            if (name.Split('/').Any(value => value == ".."
-                || value.Contains(':')
-                || value.TrimEnd(' ', '.') != value
-                || Regex.IsMatch(value, @"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", RegexOptions.IgnoreCase)))
-                throw new InvalidDataException("Unsafe archive entry: " + name);
-
-            string target = LocalFiles.Contained(destination, name.Replace('/', Path.DirectorySeparatorChar));
+            string relative = entry.FullName.Replace('\\', Path.DirectorySeparatorChar)
+                .Replace('/', Path.DirectorySeparatorChar);
+            string target = LocalFiles.Contained(destination, relative);
             if (!paths.Add(target))
-                throw new InvalidDataException("Duplicate archive entry: " + name);
+                throw new InvalidDataException("Duplicate archive entry: " + entry.FullName);
 
             int mode = (entry.ExternalAttributes >> 16) & 0xF000;
             if (mode == 0xA000 || (entry.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0)
                 throw new InvalidDataException("Archive links are not supported.");
 
-            expanded = checked(expanded + entry.Length);
-            if (expanded > MaximumExpandedBytes || archive.Entries.Count > 100000)
+            if (entry.Length > MaximumExpandedBytes - declaredBytes)
                 throw new InvalidDataException("Archive exceeds extraction limits.");
+            declaredBytes += entry.Length;
 
             LocalFiles.CheckParents(target);
             if (LocalFiles.Exists(target))
                 throw new IOException("Archive extraction requires a fresh directory: " + target);
+            entries.Add((entry, target));
         }
 
-        expanded = 0;
-        foreach (ZipArchiveEntry entry in archive.Entries) {
+        long expanded = 0;
+        byte[] buffer = new byte[81920];
+        foreach ((ZipArchiveEntry entry, string target) in entries) {
             cancellationToken.ThrowIfCancellationRequested();
-            string target = LocalFiles.Contained(
-                destination,
-                entry.FullName.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar));
             if (entry.Name.Length == 0) {
                 LocalFiles.CheckParents(Path.Combine(target, "check"));
                 Directory.CreateDirectory(target);
             } else {
                 LocalFiles.CheckParents(target);
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                CopyEntry(entry, target, MaximumExpandedBytes, ref expanded, cancellationToken);
+                CopyEntry(entry, target, buffer, MaximumExpandedBytes, ref expanded, cancellationToken);
             }
         }
     }
@@ -87,25 +85,27 @@ public static class SafeArchive {
             using var payload = new PayloadStream(input, input.Position - block.Length);
             payload.Position = 0;
             using var zip = new ZipArchive(payload, ZipArchiveMode.Read);
-            if (zip.Entries.Count > 100000)
+            if (zip.Entries.Count > MaximumEntries)
                 throw new InvalidDataException("Installer archive contains too many entries.");
 
+            var entries = new List<ZipArchiveEntry>();
             foreach (string file in RuntimeService.PayloadFiles) {
-                ZipArchiveEntry[] entries = zip.Entries.Where(item => item.FullName == file).ToArray();
-                if (entries.Length != 1 || entries[0].Length > MaximumInstallerEntryBytes) {
+                ZipArchiveEntry[] matches = zip.Entries.Where(item => item.FullName == file).ToArray();
+                if (matches.Length != 1 || matches[0].Length > MaximumInstallerEntryBytes) {
                     throw new InvalidDataException(
-                        "Installer payload is missing, duplicates, or exceeds the size limit for " +
-                        file);
+                        "Installer payload is missing, duplicates, or exceeds the size limit for " + file);
                 }
+                entries.Add(matches[0]);
             }
 
             LocalFiles.CheckParents(Path.Combine(destination, "check"));
             Directory.CreateDirectory(destination);
             long expanded = 0;
-            foreach (string file in RuntimeService.PayloadFiles) {
+            byte[] buffer = new byte[81920];
+            foreach (ZipArchiveEntry entry in entries) {
                 cancellationToken.ThrowIfCancellationRequested();
-                CopyEntry(zip.GetEntry(file)!, Path.Combine(destination, file),
-                    MaximumInstallerEntryBytes * RuntimeService.PayloadFiles.Length,
+                CopyEntry(entry, Path.Combine(destination, entry.FullName), buffer,
+                    MaximumInstallerEntryBytes * entries.Count,
                     ref expanded, cancellationToken);
             }
 
@@ -118,13 +118,13 @@ public static class SafeArchive {
     private static void CopyEntry(
         ZipArchiveEntry entry,
         string target,
+        byte[] buffer,
         long maximumBytes,
         ref long expanded,
         CancellationToken cancellationToken) {
         LocalFiles.CheckParents(target);
         using Stream source = entry.Open();
         using FileStream output = new(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        byte[] buffer = new byte[81920];
         long actual = 0;
         int count;
         while ((count = source.Read(buffer)) > 0) {

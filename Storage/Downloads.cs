@@ -13,8 +13,7 @@ public sealed class Downloads : IDisposable {
             "ReShadeCentralized (+https://github.com/AgentGTS/ReShade-Centralized)");
     }
 
-    private async Task<HttpResponseMessage> ResponseAsync(string url, CancellationToken cancellationToken) {
-        Uri uri = Url(url);
+    private async Task<HttpResponseMessage> ResponseAsync(Uri uri, CancellationToken cancellationToken) {
         HttpResponseMessage response = await client.GetAsync(
             uri,
             HttpCompletionOption.ResponseHeadersRead,
@@ -35,7 +34,7 @@ public sealed class Downloads : IDisposable {
     public async Task<string> TextAsync(string url, CancellationToken cancellationToken) {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(client.Timeout);
-        using HttpResponseMessage response = await ResponseAsync(url, deadline.Token);
+        using HttpResponseMessage response = await ResponseAsync(Url(url), deadline.Token);
         response.EnsureSuccessStatusCode();
         await response.Content.LoadIntoBufferAsync(MaximumTextBytes, deadline.Token);
         return await response.Content.ReadAsStringAsync(deadline.Token);
@@ -58,9 +57,11 @@ public sealed class Downloads : IDisposable {
         long maximumBytes = 8L * 1024 * 1024 * 1024) {
         if (maximumBytes <= 0)
             throw new ArgumentOutOfRangeException(nameof(maximumBytes));
+        Uri uri = Url(url);
+        string fileName = Path.GetFileName(uri.LocalPath);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(client.Timeout);
-        using HttpResponseMessage response = await ResponseAsync(url, deadline.Token);
+        using HttpResponseMessage response = await ResponseAsync(uri, deadline.Token);
         response.EnsureSuccessStatusCode();
         if (response.Content.Headers.ContentLength > maximumBytes)
             throw new InvalidDataException("Download exceeds the permitted size.");
@@ -82,13 +83,12 @@ public sealed class Downloads : IDisposable {
 
             await target.WriteAsync(buffer.AsMemory(0, count), deadline.Token);
             if (clock.ElapsedMilliseconds >= 250) {
-                progress?.Report(
-                    $"Downloading {Path.GetFileName(new Uri(url).LocalPath)}: {received / 1024 / 1024} MB");
+                progress?.Report($"Downloading {fileName}: {received / 1024 / 1024} MB");
                 clock.Restart();
             }
         }
 
-        progress?.Report($"Downloaded {Path.GetFileName(new Uri(url).LocalPath)} ({received / 1024 / 1024} MB)");
+        progress?.Report($"Downloaded {fileName} ({received / 1024 / 1024} MB)");
     }
 
     public void Dispose() => client.Dispose();

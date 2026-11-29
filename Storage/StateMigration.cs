@@ -4,6 +4,10 @@ using System.Text.Json.Nodes;
 namespace ReShadeCentralized;
 
 internal static class StateMigration {
+    private static readonly string[] ObjectSettings = ["RuntimeVersions", "RuntimeHashes", "VulkanLayerFiles"];
+    private static readonly string[] ListSettings =
+        ["Games", "Packages", "SelectedPackages", "OwnedVulkanApps", "OwnedVulkanRegistrations"];
+
     public static ManagerState Read(string text, string directory, out IReadOnlyList<string> repairs) {
         var changes = new List<string>();
         JsonNode? parsed;
@@ -65,13 +69,11 @@ internal static class StateMigration {
                 ". Return storage to its original path before opening it; game links still use that path.");
         }
 
-        foreach (string key in new[] { "RuntimeVersions", "RuntimeHashes", "VulkanLayerFiles" }) {
+        foreach (string key in ObjectSettings) {
             EnsureObject(document, key, changes);
         }
 
-        foreach (string key in new[] {
-            "Games", "Packages", "SelectedPackages", "OwnedVulkanApps", "OwnedVulkanRegistrations"
-        }) {
+        foreach (string key in ListSettings) {
             EnsureArray(document, key, changes);
         }
 
@@ -99,11 +101,8 @@ internal static class StateMigration {
             changes.Add("Kept installed shader packages selected for the new selection workflow.");
         }
 
-        if (!Enum.IsDefined(state.VulkanBuild)
-            || state.Games.Any(game => !Enum.IsDefined(game.Api)
-                || !Enum.IsDefined(game.Build)
-                || !Enum.IsDefined(game.Architecture)))
-            throw new InvalidDataException("Storage contains an unknown graphics API, runtime build or architecture.");
+        if (!Enum.IsDefined(state.VulkanBuild))
+            throw new InvalidDataException("Storage contains an unknown Vulkan runtime build.");
 
         int gameCount = state.Games.Count;
 
@@ -147,7 +146,8 @@ internal static class StateMigration {
             }
         }
 
-        string profile = Text(game, "Directory");
+        string savedProfile = Text(game, "Directory");
+        string profile = savedProfile;
         if (profile.Length == 0) {
             string[] candidates = links.OfType<JsonObject>()
                 .Where(link => Path.GetFileName(Text(link, "Path"))
@@ -182,7 +182,7 @@ internal static class StateMigration {
                 new GameProfile { Id = id, Executable = executable });
         }
 
-        if (Text(game, "Directory") != profile) {
+        if (savedProfile != profile) {
             game["Directory"] = profile;
             changes.Add("Recovered a game's central profile path.");
         }

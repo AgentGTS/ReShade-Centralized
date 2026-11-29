@@ -46,9 +46,10 @@ internal static class DialogLayout {
 
         control.Dock = DockStyle.Fill;
         control.Margin = rowMargin;
-        table.Controls.Add(control, fieldLabel == null && fullWidth ? 0 : 1, row);
+        bool spanColumns = fieldLabel == null && fullWidth;
+        table.Controls.Add(control, spanColumns ? 0 : 1, row);
 
-        if (fieldLabel == null && fullWidth)
+        if (spanColumns)
             table.SetColumnSpan(control, 2);
 
         return fieldLabel;

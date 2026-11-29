@@ -2,15 +2,17 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace ReShadeCentralized;
 
 public sealed class RuntimeUpdateService : IDisposable {
     private const int MaximumResponseBytes = 1024 * 1024;
     private static readonly Uri TagsEndpoint = new("https://api.github.com/repos/crosire/reshade/tags?per_page=100");
+    private static readonly Regex StableTag = new(@"\Av?[0-9]+\.[0-9]+\.[0-9]+\z");
+    private static readonly long MaximumResetTimestamp = DateTimeOffset.MaxValue.ToUnixTimeSeconds();
     private readonly HttpClient client;
-    private EntityTagHeaderValue? cachedTag;
-    private Version? cachedVersion;
+    private (EntityTagHeaderValue Tag, Version Version)? cachedResponse;
 
     public DateTimeOffset NextAllowedCheck { get; private set; } = DateTimeOffset.MinValue;
 
@@ -33,29 +35,26 @@ public sealed class RuntimeUpdateService : IDisposable {
         }
 
         using var request = new HttpRequestMessage(HttpMethod.Get, TagsEndpoint);
-        if (cachedVersion != null && cachedTag != null)
-            request.Headers.IfNoneMatch.Add(cachedTag);
+        var cached = cachedResponse;
+        if (cached is { } previous)
+            request.Headers.IfNoneMatch.Add(previous.Tag);
 
         using HttpResponseMessage response = await client.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
             deadline.Token).ConfigureAwait(false);
-        if (response.RequestMessage?.RequestUri is Uri actual && !IsTagsEndpoint(actual))
+        if (response.RequestMessage?.RequestUri is Uri actual
+            && (!actual.IsAbsoluteUri || actual.AbsoluteUri != TagsEndpoint.AbsoluteUri))
             throw new InvalidDataException("The ReShade update check reached an untrusted address.");
 
         bool rateLimited = response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests;
-        if (rateLimited || response.Headers.TryGetValues("X-RateLimit-Remaining", out var remaining)
-            && remaining.Any(value => value.Trim() == "0"))
-            NextAllowedCheck = RetryAfter(response);
-        else
-            NextAllowedCheck = DateTimeOffset.MinValue;
+        bool exhausted = response.Headers.TryGetValues("X-RateLimit-Remaining", out var remaining)
+            && remaining.Any(value => value.Trim() == "0");
+        NextAllowedCheck = rateLimited || exhausted ? RetryAfter(response) : DateTimeOffset.MinValue;
 
         if (response.StatusCode == HttpStatusCode.NotModified) {
-            if (cachedVersion == null || cachedTag == null)
-                throw new InvalidDataException("GitHub returned an uncached update-check response.");
-
             deadline.Token.ThrowIfCancellationRequested();
-            return cachedVersion;
+            return cached?.Version ?? throw new InvalidDataException("GitHub returned an uncached update-check response.");
         }
 
         response.EnsureSuccessStatusCode();
@@ -76,21 +75,11 @@ public sealed class RuntimeUpdateService : IDisposable {
             content.Write(buffer, 0, count);
         }
 
-        Version latest = ParseTags(content.GetBuffer().AsMemory(0, checked((int)content.Length)));
+        Version latest = ParseTags(content.GetBuffer().AsMemory(0, (int)content.Length));
         deadline.Token.ThrowIfCancellationRequested();
-        cachedVersion = latest;
-        cachedTag = response.Headers.ETag;
+        cachedResponse = response.Headers.ETag is { } tag ? (tag, latest) : null;
         return latest;
     }
-
-    private static bool IsTagsEndpoint(Uri uri) => uri.IsAbsoluteUri
-        && uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
-        && uri.Host.Equals(TagsEndpoint.Host, StringComparison.OrdinalIgnoreCase)
-        && uri.IsDefaultPort
-        && string.IsNullOrEmpty(uri.UserInfo)
-        && uri.AbsolutePath.Equals(TagsEndpoint.AbsolutePath, StringComparison.Ordinal)
-        && uri.Query.Equals(TagsEndpoint.Query, StringComparison.Ordinal)
-        && string.IsNullOrEmpty(uri.Fragment);
 
     private static Version ParseTags(ReadOnlyMemory<byte> content) {
         using JsonDocument document = JsonDocument.Parse(content);
@@ -104,14 +93,10 @@ public sealed class RuntimeUpdateService : IDisposable {
                 throw new InvalidDataException("GitHub returned an invalid ReShade version tag.");
 
             string text = name.GetString()!;
-            if (text.Length > 64)
-                continue;
-            string number = text.StartsWith('v') ? text[1..] : text;
-            string[] components = number.Split('.');
-            if (components.Length != 3 || components.Any(component => component.Length == 0
-                    || component.Any(character => character is < '0' or > '9')))
+            if (text.Length > 64 || !StableTag.IsMatch(text))
                 continue;
 
+            ReadOnlySpan<char> number = text.AsSpan(text.StartsWith('v') ? 1 : 0);
             if (!Version.TryParse(number, out Version? candidate))
                 throw new InvalidDataException("GitHub returned an invalid ReShade version number.");
 
@@ -124,28 +109,28 @@ public sealed class RuntimeUpdateService : IDisposable {
 
     private static DateTimeOffset RetryAfter(HttpResponseMessage response) {
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        DateTimeOffset? next = null;
+        DateTimeOffset next = now;
         RetryConditionHeaderValue? retry = response.Headers.RetryAfter;
-        if (retry?.Date is DateTimeOffset date && date > now)
+        if (retry?.Date is DateTimeOffset date && date > next)
             next = date;
         if (retry?.Delta is TimeSpan delay && delay > TimeSpan.Zero) {
             DateTimeOffset requested = delay > DateTimeOffset.MaxValue - now
                 ? DateTimeOffset.MaxValue : now.Add(delay);
-            if (next == null || requested > next)
+            if (requested > next)
                 next = requested;
         }
         if (response.Headers.TryGetValues("X-RateLimit-Reset", out var values)) {
             foreach (string value in values) {
                 if (long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out long seconds)
-                    && seconds >= 0 && seconds <= DateTimeOffset.MaxValue.ToUnixTimeSeconds()) {
+                    && seconds >= 0 && seconds <= MaximumResetTimestamp) {
                     DateTimeOffset reset = DateTimeOffset.FromUnixTimeSeconds(seconds);
-                    if (reset > now && (next == null || reset > next))
+                    if (reset > next)
                         next = reset;
                 }
             }
         }
 
-        return next ?? now.AddHours(1);
+        return next == now ? now.AddHours(1) : next;
     }
 
     public void Dispose() => client.Dispose();

@@ -63,42 +63,53 @@ public static class GameFiles {
             && LocalFiles.Same(link.Target, Path.Combine(binaries, RuntimeFileName(alternate)));
     }
 
-    public static bool IsOwnedLink(OwnedLink link) {
-        string? target = LocalFiles.Link(link.Path);
-        return target != null
-            && LocalFiles.Same(
-                Path.GetFullPath(Path.Combine(Path.GetDirectoryName(link.Path)!, target)),
-                link.Target);
+    public static bool IsOwnedLink(OwnedLink link) => new GameFileInspection(link.Path).PointsTo(link.Target);
+}
+
+internal sealed class GameFileInspection {
+    private readonly FileInfo file;
+    private bool? isDirectory;
+    private bool? hasFileTarget;
+    private bool? isReShadeHook;
+
+    public GameFileInspection(string path) {
+        file = new FileInfo(path);
+        LinkTarget = file.LinkTarget;
     }
 
-    internal static bool IsReShadeHook(string path) {
-        if (HasFileTarget(path))
-            return PortableExecutable.IsReShade(path);
+    public string FilePath => file.FullName;
+    public string? LinkTarget { get; }
+    public bool Exists => LinkTarget != null || file.Exists;
+    public bool IsDirectory => isDirectory ??= Directory.Exists(FilePath);
+    public bool HasFileTarget => hasFileTarget ??= CheckFileTarget();
+    public bool IsReShadeHook => isReShadeHook ??= HasFileTarget
+        ? PortableExecutable.IsReShade(FilePath)
+        : Path.GetFileName(LinkTarget) is string name
+            && (name.Equals("ReShade32.dll", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("ReShade64.dll", StringComparison.OrdinalIgnoreCase));
+    public bool CanReplaceLink => LinkTarget != null
+        && (file.Name.Equals("ReShade.ini", StringComparison.OrdinalIgnoreCase) || IsReShadeHook);
 
-        string? target = LocalFiles.Link(path);
-        string name = Path.GetFileName(target) ?? "";
-        return target != null && (name.Equals("ReShade32.dll", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("ReShade64.dll", StringComparison.OrdinalIgnoreCase));
+    public bool PointsTo(string target) => LinkTarget != null
+        && LocalFiles.Same(Path.Combine(file.DirectoryName!, LinkTarget), target);
+
+    private bool CheckFileTarget() {
+        if (LinkTarget == null)
+            return file.Exists;
+
+        // Windows can report a dangling link as an existing file.
+        return file.ResolveLinkTarget(true) is { } target && File.Exists(target.FullName);
     }
-
-    internal static bool HasFileTarget(string path) {
-        if (LocalFiles.Link(path) == null)
-            return File.Exists(path);
-
-        // Windows can report a dangling link as an existing file. Inspect its final target before reading it.
-        FileSystemInfo? target = new FileInfo(path).ResolveLinkTarget(true);
-        return target != null && File.Exists(target.FullName) && !Directory.Exists(target.FullName);
-    }
-
-    internal static bool CanReplaceReShadeLink(string path) => LocalFiles.Link(path) != null
-        && (Path.GetFileName(path).Equals("ReShade.ini", StringComparison.OrdinalIgnoreCase) || IsReShadeHook(path));
-
 }
 
 public sealed record ExistingInstallationNotice(string Message, bool BlocksInstallation);
 
 public static class InstallationInspection {
-    public static string? GetInstallationWarning(GameProfile game) {
+    public static string? GetInstallationWarning(GameProfile game) =>
+        GetInstallationWarning(game, new(StringComparer.OrdinalIgnoreCase));
+
+    internal static string? GetInstallationWarning(
+        GameProfile game, Dictionary<string, bool> availableTargets) {
         var issues = new List<string>();
         if (string.IsNullOrWhiteSpace(game.Executable))
             issues.Add("Select this profile's game executable with Repair / edit.");
@@ -111,11 +122,18 @@ public static class InstallationInspection {
         foreach (OwnedLink link in game.Links) {
             try {
                 LocalFiles.CheckParents(link.Path);
-                if (!IsOwnedLink(link)) {
-                    bool occupied = LocalFiles.Exists(link.Path) || Directory.Exists(link.Path);
+                var file = new GameFileInspection(link.Path);
+                if (!file.PointsTo(link.Target)) {
+                    bool occupied = file.Exists || file.IsDirectory;
                     issues.Add((occupied ? "Managed link was replaced: " : "Managed link is missing: ") + link.Path);
-                } else if (!File.Exists(link.Target))
-                    issues.Add("Linked file is missing or unavailable: " + link.Target);
+                } else {
+                    if (!availableTargets.TryGetValue(link.Target, out bool available)) {
+                        available = File.Exists(link.Target);
+                        availableTargets[link.Target] = available;
+                    }
+                    if (!available)
+                        issues.Add("Linked file is missing or unavailable: " + link.Target);
+                }
             } catch (Exception error) when (error is IOException or UnauthorizedAccessException or
                 ArgumentException or NotSupportedException or System.Security.SecurityException) {
                 issues.Add("Cannot inspect managed link: " + link.Path + "\n" + error.Message);
@@ -132,31 +150,37 @@ public static class InstallationInspection {
         IReadOnlyList<OwnedLink> managedLinks,
         bool includePaths = true) {
         string? gamePath = PortableExecutable.GetValidatedGamePath(executable);
-        return gamePath == null ? null : InspectDirectory(Path.GetDirectoryName(gamePath)!, api, managedLinks, includePaths);
+        if (gamePath == null)
+            return null;
+
+        string directory = Path.GetDirectoryName(gamePath)!;
+        return InspectDirectory(directory, api, managedLinks, includePaths,
+            InspectionPaths(directory).Select(path => new GameFileInspection(path)));
     }
 
     internal static ExistingInstallationNotice? InspectDirectory(
         string directory,
         RenderApi? api,
         IReadOnlyList<OwnedLink> managedLinks,
-        bool includePaths) {
+        bool includePaths,
+        IEnumerable<GameFileInspection> files) {
         string? proxy = api.HasValue ? Proxy(api.Value) : null;
         var unmanaged = new List<string>();
         var changed = new List<string>();
         var otherApis = new List<string>();
         var unrelated = new List<string>();
-        foreach (string path in InspectionPaths(directory)) {
-            string name = Path.GetFileName(path);
-            string label = includePaths ? path : name;
-            if (!LocalFiles.Exists(path))
+        foreach (GameFileInspection file in files) {
+            if (!file.Exists)
                 continue;
 
-            OwnedLink? owned = managedLinks.FirstOrDefault(link => LocalFiles.Same(link.Path, path));
+            string name = Path.GetFileName(file.FilePath);
+            string label = includePaths ? file.FilePath : name;
+            OwnedLink? owned = managedLinks.FirstOrDefault(link => LocalFiles.Same(link.Path, file.FilePath));
             if (owned != null) {
-                if (IsOwnedLink(owned))
+                if (file.PointsTo(owned.Target))
                     continue;
 
-                if (!CanReplaceReShadeLink(path)) {
+                if (!file.CanReplaceLink) {
                     changed.Add(label);
                     continue;
                 }
@@ -164,7 +188,7 @@ public static class InstallationInspection {
 
             if (name == "ReShade.ini")
                 unmanaged.Add(label);
-            else if (IsReShadeHook(path)) {
+            else if (file.IsReShadeHook) {
                 unmanaged.Add(label);
                 if (api.HasValue && name != proxy)
                     otherApis.Add(label);

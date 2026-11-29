@@ -1,6 +1,4 @@
 using System.ComponentModel;
-using System.Diagnostics;
-using System.Drawing.Drawing2D;
 
 namespace ReShadeCentralized;
 
@@ -16,7 +14,6 @@ internal sealed class GameDialog : Form {
     private CancellationTokenSource? detectionCancellation;
     private RuntimeBuild? nonVulkanBuild;
     private bool usingGlobalBuild;
-    private bool dialogClosing;
     private bool sizingDialog;
     private Font? confirmationFont;
 
@@ -131,7 +128,8 @@ internal sealed class GameDialog : Form {
         api.SelectedItem = !string.IsNullOrWhiteSpace(game?.Executable) ? original.Api : ApiPlaceholder;
         build.Items.Add(BuildPlaceholder);
         build.Items.AddRange(Enum.GetValues<RuntimeBuild>().Cast<object>().ToArray());
-        build.SelectedItem = game == null ? BuildPlaceholder : original.Build;
+        build.SelectedItem = game == null ? BuildPlaceholder :
+            api.SelectedItem is RenderApi.Vulkan ? global : original.Build;
         build.Format += (_, e) => {
             if (api.SelectedItem is RenderApi.Vulkan && e.ListItem is RuntimeBuild runtimeBuild)
                 e.Value = $"{DisplayNames.For(runtimeBuild)} (Global)";
@@ -153,15 +151,8 @@ internal sealed class GameDialog : Form {
             AccessibleRole = AccessibleRole.Graphic
         };
         warningIcon.Paint += (_, e) => {
-            float scale = Math.Min(warningIcon.ClientSize.Width, warningIcon.ClientSize.Height) / 16f;
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            e.Graphics.ScaleTransform(scale, scale);
             Color color = warningText.ForeColor == DarkTheme.Warning ? DarkTheme.Warning : DarkTheme.Accent;
-            using var pen = new Pen(color, 1.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
-            using var fill = new SolidBrush(color);
-            e.Graphics.DrawEllipse(pen, 1.5f, 1.5f, 13, 13);
-            e.Graphics.FillEllipse(fill, 7.2f, 4, 1.6f, 1.6f);
-            e.Graphics.DrawLine(pen, 8, 7, 8, 11.5f);
+            StatusIcon.Draw(e.Graphics, warningIcon.ClientRectangle, color, ApiCheckState.Detected);
         };
         warningPanel.Controls.Add(warningIcon, 0, 0);
         warningViewport.Controls.Add(warningText);
@@ -190,17 +181,18 @@ internal sealed class GameDialog : Form {
         detectionHint.MouseEnter += (_, _) => HighlightCheckLink(true);
         detectionHint.MouseLeave += (_, _) => HighlightCheckLink(false);
         api.SelectedIndexChanged += (_, _) => UpdateBuild();
-        build.SelectedIndexChanged += (_, _) => UpdateInstallationNotice();
-        replaceConfirmation.CheckedChanged += (_, _) => UpdateInstallationNotice();
+        build.SelectedIndexChanged += (_, _) => {
+            if (build.Enabled)
+                UpdateInstallationNotice();
+        };
+        replaceConfirmation.CheckedChanged += (_, _) => UpdateInstallButton();
         executable.TextChanged += (_, _) => {
             CancelApiDetection();
-            SetDetectionHint("Check graphics API", ApiCheckState.Ready);
+            SetDetectionHint("Check graphics API", ApiCheckState.Ready, resizeDialog: false);
             UpdateInstallationNotice();
         };
-        if (!string.IsNullOrWhiteSpace(game?.Executable) && original.Api == RenderApi.Vulkan)
-            build.SelectedItem = global;
+        SetDetectionHint("Check graphics API", ApiCheckState.Ready, resizeDialog: false);
         UpdateBuild();
-        SetDetectionHint("Check graphics API", ApiCheckState.Ready);
     }
 
     public GameProfile Result() {
@@ -219,6 +211,7 @@ internal sealed class GameDialog : Form {
         bool vulkan = api.SelectedItem is RenderApi.Vulkan;
         if (vulkan && !usingGlobalBuild) {
             nonVulkanBuild = build.SelectedItem as RuntimeBuild?;
+            build.Enabled = false;
             build.SelectedItem = global;
         } else if (!vulkan && usingGlobalBuild)
             build.SelectedItem = nonVulkanBuild.HasValue ? nonVulkanBuild.Value : BuildPlaceholder;
@@ -230,9 +223,6 @@ internal sealed class GameDialog : Form {
     }
 
     private async Task DetectApiAsync() {
-        if (dialogClosing || IsDisposed || Disposing)
-            return;
-
         CancelApiDetection();
         string path = executable.Text.Trim();
         if (path.Length == 0) {
@@ -249,28 +239,20 @@ internal sealed class GameDialog : Form {
             RenderApi? detected = await Task.Run(
                 () => GraphicsApiDetector.Detect(path, cancellation.Token),
                 cancellation.Token);
-            if (!CanDisplayDetection(cancellation.Token))
+            if (cancellation.IsCancellationRequested)
                 return;
 
             if (detected.HasValue)
                 SetDetectionHint($"Recommended API: {DisplayNames.For(detected.Value)}.", ApiCheckState.Detected);
             else
                 SetDetectionHint("No API recommendation from this executable. Select it below.", ApiCheckState.Warning);
-        } catch (OperationCanceledException) {
+        } catch (OperationCanceledException) when (cancellation.IsCancellationRequested) {
             // A changed path or closed dialog makes this result obsolete.
-        } catch (Exception error) {
-            // Recommendations are optional and must not interrupt a confirmed installation.
-            Trace.TraceWarning($"Graphics API recommendation failed: {error}");
-            if (CanDisplayDetection(cancellation.Token))
-                SetDetectionHint("Could not check the graphics API. Select it manually.", ApiCheckState.Warning);
         } finally {
             if (ReferenceEquals(detectionCancellation, cancellation))
                 detectionCancellation = null;
         }
     }
-
-    private bool CanDisplayDetection(CancellationToken cancellationToken) =>
-        !dialogClosing && !IsDisposed && !Disposing && !cancellationToken.IsCancellationRequested;
 
     private void CancelApiDetection() => detectionCancellation?.Cancel();
 
@@ -283,7 +265,7 @@ internal sealed class GameDialog : Form {
         detectionIcon.ForeColor = color;
     }
 
-    private void SetDetectionHint(string text, ApiCheckState state) {
+    private void SetDetectionHint(string text, ApiCheckState state, bool resizeDialog = true) {
         detectionHint.Links.Clear();
         detectionHint.Text = text;
         if (state == ApiCheckState.Ready)
@@ -298,7 +280,8 @@ internal sealed class GameDialog : Form {
         detectionIcon.ForeColor = color;
         detectionIcon.State = state;
         detectionPanel.Visible = text.Length > 0;
-        UpdateDialogSize();
+        if (resizeDialog)
+            UpdateDialogSize();
     }
 
     private void UpdateInstallationNotice() {
@@ -318,7 +301,7 @@ internal sealed class GameDialog : Form {
                     managedLinks,
                     includePaths: false);
             }
-        } catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+        } catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or
             ArgumentException or Win32Exception) {
             notice = new("Cannot review this installation. " + error.Message, true);
         }
@@ -328,9 +311,7 @@ internal sealed class GameDialog : Form {
 
         ReviewedPlan = plan;
         replaceConfirmation.Visible = plan?.RequiresConfirmation == true && plan.Conflict == null;
-        installButton.Enabled = plan is { Conflict: null }
-            && notice?.BlocksInstallation != true
-            && (!plan.RequiresConfirmation || replaceConfirmation.Checked);
+        UpdateInstallButton();
         warningText.Text = (notice?.Message ?? "").ReplaceLineEndings(Environment.NewLine);
         warningText.ForeColor = notice?.BlocksInstallation == true || plan?.RequiresConfirmation == true ?
             DarkTheme.Warning : DarkTheme.Muted;
@@ -339,13 +320,13 @@ internal sealed class GameDialog : Form {
         UpdateDialogSize();
     }
 
+    private void UpdateInstallButton() => installButton.Enabled = ReviewedPlan is { Conflict: null } plan
+        && (!plan.RequiresConfirmation || ReplacementConfirmed);
+
     protected override void OnFormClosing(FormClosingEventArgs e) {
         base.OnFormClosing(e);
-        if (!e.Cancel) {
-            dialogClosing = true;
+        if (!e.Cancel)
             CancelApiDetection();
-            detectionIcon.Visible = false;
-        }
     }
 
     protected override bool ProcessDialogKey(Keys keyData) {
@@ -357,7 +338,6 @@ internal sealed class GameDialog : Form {
 
     protected override void Dispose(bool disposing) {
         if (disposing) {
-            dialogClosing = true;
             CancelApiDetection();
             confirmationFont?.Dispose();
         }
