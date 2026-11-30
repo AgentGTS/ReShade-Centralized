@@ -1,9 +1,33 @@
 namespace ReShadeCentralized;
 
 internal abstract class AppGrid : DataGridView {
+    protected AppGrid(string? accessibleName = null) {
+        DoubleBuffered = true;
+        Dock = DockStyle.Fill;
+        AutoGenerateColumns = false;
+        AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.AllCells;
+        AllowUserToAddRows = false;
+        AllowUserToDeleteRows = false;
+        RowHeadersVisible = false;
+        SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+        MultiSelect = false;
+        AccessibleName = accessibleName;
+    }
+
+    protected DataGridViewColumn AddGridColumn(DataGridViewColumn column, string name, string? heading = null) {
+        column.Name = name;
+        column.HeaderText = heading ?? name;
+        Columns.Add(column);
+        return column;
+    }
+
+    protected Rectangle CenterCell(Rectangle bounds) {
+        int size = LogicalToDeviceUnits(16);
+        return new(bounds.Left + (bounds.Width - size) / 2, bounds.Top + (bounds.Height - size) / 2, size, size);
+    }
+
     protected override void OnVisibleChanged(EventArgs e) {
         base.OnVisibleChanged(e);
-        // WinForms can leave scrollbars disabled when a hidden grid is re-enabled.
         if (Visible && Enabled && (!VerticalScrollBar.Enabled || !HorizontalScrollBar.Enabled))
             PerformLayout();
     }

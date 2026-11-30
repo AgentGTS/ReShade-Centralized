@@ -19,20 +19,20 @@ public static class GameFiles {
     internal static IEnumerable<string> InspectionPaths(string directory) =>
         ProxyNames.Append("ReShade.ini").Select(name => Path.Combine(directory, name));
 
-    internal static string RuntimeFileName(CpuArchitecture architecture) =>
-        architecture == CpuArchitecture.X64 ? "ReShade64.dll" : "ReShade32.dll";
+    internal static string RuntimePath(CentralPaths paths, RuntimeBuild build, CpuArchitecture architecture) =>
+        Path.Combine(paths.Binaries(build), architecture == CpuArchitecture.X64 ? "ReShade64.dll" : "ReShade32.dll");
 
     internal static bool IsClaimedByAnotherProfile(ManagerState state, GameProfile game, string path) =>
         state.Games.Any(other => other.Id != game.Id
             && other.Links.Any(link => LocalFiles.Same(link.Path, path)));
 
-    internal static IEnumerable<OwnedLink> ExpectedLinks(CentralPaths paths, GameProfile game) {
-        string directory = Path.GetDirectoryName(game.Executable)!;
-        yield return new(Path.Combine(directory, "ReShade.ini"), ConfigurationService.ConfigPath(game));
+    internal static IEnumerable<OwnedLink> ExpectedLinks(CentralPaths paths, GameProfile game,
+        string? directory = null, string? profile = null, CpuArchitecture? architecture = null) {
+        directory ??= Path.GetDirectoryName(game.Executable)!;
+        yield return new(Path.Combine(directory, "ReShade.ini"), ConfigurationService.ConfigPath(profile ?? game.Directory));
 
         if (Proxy(game.Api) is string proxy)
-            yield return new(Path.Combine(directory, proxy),
-                Path.Combine(paths.Binaries(game.Build), RuntimeFileName(game.Architecture)));
+            yield return new(Path.Combine(directory, proxy), RuntimePath(paths, game.Build, architecture ?? game.Architecture));
     }
 
     internal static bool IsInstallationLink(CentralPaths paths, GameProfile game, OwnedLink link) {
@@ -41,7 +41,7 @@ public static class GameFiles {
 
         string directory = Path.GetDirectoryName(game.Executable)!;
         try {
-            LocalFiles.Contained(directory, Path.GetRelativePath(directory, link.Path));
+            LocalFiles.ContainedPath(directory, link.Path);
         } catch (InvalidDataException) {
             return false;
         }
@@ -53,15 +53,16 @@ public static class GameFiles {
             && name is "d3d10.dll" or "d3d11.dll" or "d3d12.dll"))
             return false;
 
-        string binaries = paths.Binaries(game.Build);
-        if (LocalFiles.Same(link.Target, Path.Combine(binaries, RuntimeFileName(game.Architecture))))
+        if (LocalFiles.Same(link.Target, RuntimePath(paths, game.Build, game.Architecture)))
             return true;
 
-        // Older installs could use a different runtime architecture in a game subfolder.
         CpuArchitecture alternate = game.Architecture == CpuArchitecture.X64 ? CpuArchitecture.X86 : CpuArchitecture.X64;
         return !LocalFiles.Same(directory, Path.GetDirectoryName(link.Path)!)
-            && LocalFiles.Same(link.Target, Path.Combine(binaries, RuntimeFileName(alternate)));
+            && LocalFiles.Same(link.Target, RuntimePath(paths, game.Build, alternate));
     }
+
+    internal static bool CanManageRecordedLink(ManagerState state, GameProfile game, OwnedLink link) =>
+        IsInstallationLink(state.Paths, game, link) && !IsClaimedByAnotherProfile(state, game, link.Path);
 
     public static bool IsOwnedLink(OwnedLink link) => new GameFileInspection(link.Path).PointsTo(link.Target);
 }
@@ -81,6 +82,7 @@ internal sealed class GameFileInspection {
     public string? LinkTarget { get; }
     public bool Exists => LinkTarget != null || file.Exists;
     public bool IsDirectory => isDirectory ??= Directory.Exists(FilePath);
+    public bool Occupied => Exists || IsDirectory;
     public bool HasFileTarget => hasFileTarget ??= CheckFileTarget();
     public bool IsReShadeHook => isReShadeHook ??= HasFileTarget
         ? PortableExecutable.IsReShade(FilePath)
@@ -97,7 +99,6 @@ internal sealed class GameFileInspection {
         if (LinkTarget == null)
             return file.Exists;
 
-        // Windows can report a dangling link as an existing file.
         return file.ResolveLinkTarget(true) is { } target && File.Exists(target.FullName);
     }
 }
@@ -124,18 +125,17 @@ public static class InstallationInspection {
                 LocalFiles.CheckParents(link.Path);
                 var file = new GameFileInspection(link.Path);
                 if (!file.PointsTo(link.Target)) {
-                    bool occupied = file.Exists || file.IsDirectory;
-                    issues.Add((occupied ? "Managed link was replaced: " : "Managed link is missing: ") + link.Path);
-                } else {
-                    if (!availableTargets.TryGetValue(link.Target, out bool available)) {
-                        available = File.Exists(link.Target);
-                        availableTargets[link.Target] = available;
-                    }
-                    if (!available)
-                        issues.Add("Linked file is missing or unavailable: " + link.Target);
+                    issues.Add((file.Occupied ? "Managed link was replaced: " : "Managed link is missing: ") + link.Path);
+                    continue;
                 }
-            } catch (Exception error) when (error is IOException or UnauthorizedAccessException or
-                ArgumentException or NotSupportedException or System.Security.SecurityException) {
+
+                if (!availableTargets.TryGetValue(link.Target, out bool available)) {
+                    available = File.Exists(link.Target);
+                    availableTargets[link.Target] = available;
+                }
+                if (!available)
+                    issues.Add("Linked file is missing or unavailable: " + link.Target);
+            } catch (Exception error) when (LocalFiles.IsPathError(error)) {
                 issues.Add("Cannot inspect managed link: " + link.Path + "\n" + error.Message);
             }
         }

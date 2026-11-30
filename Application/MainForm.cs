@@ -1,11 +1,10 @@
-using System.Reflection;
-
 namespace ReShadeCentralized;
 
 public sealed partial class MainForm : Form {
-    private static readonly string AppVersion =
-        typeof(MainForm).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!
-            .InformationalVersion.Split('+')[0];
+    private const int GamesTabIndex = 0;
+    private const int SettingsTabIndex = 2;
+    private const int CreditsTabIndex = 4;
+
     private static readonly Font sectionTitleFont = new(DarkTheme.BodyFont, FontStyle.Bold);
 
     private readonly CentralStorage storage;
@@ -15,14 +14,15 @@ public sealed partial class MainForm : Form {
     private readonly RuntimeInstaller runtimes;
     private readonly ShaderCatalog shaderCatalog;
     private readonly ShaderLibrary shaders;
-    private readonly NavigationTabs tabs = new() {
-        Dock = DockStyle.Fill
-    };
+    private readonly NavigationTabs tabs = new() { Dock = DockStyle.Fill };
 
     private readonly TextBox activityLog = new() {
         Multiline = true,
         ReadOnly = true,
-        Dock = DockStyle.Fill
+        Dock = DockStyle.Fill,
+        Font = DarkTheme.MonospaceFont,
+        WordWrap = false,
+        ScrollBars = ScrollBars.Both
     };
 
     private readonly Label statusLabel = new() {
@@ -34,6 +34,8 @@ public sealed partial class MainForm : Form {
 
     private readonly List<(Button Button, Func<bool> IsAvailable)> actionAvailability = [];
     private readonly IProgress<string> progress;
+    private bool IsFormUnavailable => IsDisposed || Disposing;
+    private bool IsClosing => closeAfterOperation || IsFormUnavailable;
 
     public MainForm(string applicationDirectory) {
         var registry = new WindowsLayerRegistry();
@@ -48,7 +50,7 @@ public sealed partial class MainForm : Form {
             Icon = new Icon(icon);
         }
 
-        Text = $"ReShade Centralized {AppVersion}";
+        Text = "ReShade Centralized";
         ClientSize = new(1080, 760);
         MinimumSize = new(900, 650);
         StartPosition = FormStartPosition.CenterScreen;
@@ -57,36 +59,23 @@ public sealed partial class MainForm : Form {
         progress = new Progress<string>(WriteLog);
         storage.Warning += message => progress.Report(message);
 
-        var root = new TableLayoutPanel {
-            Dock = DockStyle.Fill,
-            RowCount = 2,
-            ColumnCount = 1,
-            Padding = new Padding(24)
-        };
-        root.RowStyles.Add(new(SizeType.Percent, 100));
-        root.RowStyles.Add(new(SizeType.AutoSize));
+        TableLayoutPanel root = DialogLayout.FillTable(1, new(SizeType.Percent, 100), new(SizeType.AutoSize));
+        root.Padding = new Padding(24);
         Controls.Add(root);
         root.Controls.Add(tabs);
 
-        var footer = new TableLayoutPanel {
-            Dock = DockStyle.Fill,
-            ColumnCount = 6,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Margin = new Padding(0, 12, 0, 0)
-        };
+        TableLayoutPanel footer = DialogLayout.FillTable(6);
+        footer.AutoSize = true;
+        footer.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        footer.Margin = new Padding(0, 12, 0, 0);
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int column = 1; column < footer.ColumnCount; column++) {
+        for (int column = 1; column < footer.ColumnCount; column++)
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        }
 
         footer.Controls.Add(statusLabel, 0, 0);
         BuildRuntimeUpdateNotice(footer);
         footer.Controls.Add(runtimeStatusLabel, 2, 0);
-        FlowLayoutPanel storageCommands = CreateCommandBar();
-        storageCommands.Controls.Add(cancelButton);
-        storageCommands.Controls.Add(chooseStorageButton);
-        footer.Controls.Add(storageCommands, 3, 0);
+        footer.Controls.Add(DialogLayout.CommandBar(cancelButton, chooseStorageButton), 3, 0);
 
         var helpButton = new FlatButton("?") {
             AutoSize = false,
@@ -108,7 +97,7 @@ public sealed partial class MainForm : Form {
         root.Controls.Add(footer);
 
         cancelButton.Click += async (_, _) => {
-            if (storageLoadFailed && operationCancellation == null)
+            if (CanRetryStorage && operationCancellation == null)
                 await InitializeAsync();
             else
                 operationCancellation?.Cancel();
@@ -118,15 +107,12 @@ public sealed partial class MainForm : Form {
         BuildPackages();
         BuildSettings();
 
-        tabs.SelectedIndexChanged += async (_, _) => await RefreshVulkanStatusAsync();
         vulkanBuildSelector.SelectedIndexChanged += (_, _) => RefreshVulkanBuildStatus();
         TableLayoutPanel activity = CreatePage("Activity");
-        activityLog.Font = DarkTheme.MonospaceFont;
-        activityLog.WordWrap = false;
-        activityLog.ScrollBars = ScrollBars.Both;
         activity.Controls.Add(activityLog, 0, 0);
         activity.SetRowSpan(activityLog, 3);
         BuildCredits();
+        tabs.SelectedIndexChanged += OnSelectedTabChanged;
         Shown += async (_, _) => await InitializeAsync();
 
         FormClosing += CloseWhenIdle;
@@ -138,8 +124,23 @@ public sealed partial class MainForm : Form {
         };
         DarkTheme.Apply(this);
         SetStorageControlsLocked(true);
-        statusLabel.Text = "Loading central storage";
+        statusLabel.Text = StorageLoadingIndicator.Description;
         storageLoading.BeginLoading();
+    }
+
+    private void OnSelectedTabChanged(object? sender, EventArgs e) {
+        if (tabs.SelectedIndex == GamesTabIndex) {
+            RefreshAsync(RefreshGameWarningsAsync);
+            return;
+        }
+
+        gameWarningRefreshCancellation?.Cancel();
+        if (tabs.SelectedIndex == SettingsTabIndex)
+            RefreshAsync(RefreshVulkanStatusAsync);
+        else if (tabs.SelectedIndex == CreditsTabIndex)
+            RefreshCredits();
+
+        static async void RefreshAsync(Func<Task> refresh) => await refresh();
     }
 
     private void ShowHelp() {
@@ -162,18 +163,24 @@ public sealed partial class MainForm : Form {
             button.Enabled = isAvailable();
         }
 
-        button.Click += async (_, _) => {
-            try {
-                await action();
-            } catch (Exception e) {
-                ReportError(e);
-            }
-        };
+        button.Click += async (_, _) => await RunUiActionAsync(action);
         return button;
     }
 
+    private async Task RunUiActionAsync(Func<Task> action) {
+        try {
+            await action();
+        } catch (Exception error) {
+            ReportError(error);
+        }
+    }
+
+    private bool ConfirmWarning(string message, string title, MessageBoxButtons buttons = MessageBoxButtons.YesNo) =>
+        MessageBox.Show(this, message, title, buttons, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2)
+            is DialogResult.Yes or DialogResult.OK;
+
     private void UpdateActionAvailability() {
-        if (operationCancellation != null || IsDisposed || Disposing)
+        if (operationCancellation != null || IsFormUnavailable)
             return;
 
         foreach ((Button button, Func<bool> isAvailable) in actionAvailability) {
@@ -185,58 +192,34 @@ public sealed partial class MainForm : Form {
         var page = new TabPage(tabName) { Padding = new Padding(20) };
         tabs.TabPages.Add(page);
 
-        var layout = new TableLayoutPanel {
-            Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 3,
-            Margin = Padding.Empty
-        };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        TableLayoutPanel layout = DialogLayout.FillColumn(
+            new(SizeType.AutoSize), new(SizeType.Percent, 100), new(SizeType.AutoSize));
+        layout.Margin = Padding.Empty;
         page.Controls.Add(layout);
         return layout;
     }
 
-    private static FlowLayoutPanel CreateCommandBar() => new() {
-        AutoSize = true,
-        AutoSizeMode = AutoSizeMode.GrowAndShrink,
-        WrapContents = false,
-        Dock = DockStyle.Fill,
-        Margin = Padding.Empty
-    };
-
-    private static TableLayoutPanel CreateSection(TableLayoutPanel parent, string title) {
-        var section = new TableLayoutPanel {
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            Padding = new Padding(18),
-            Margin = new Padding(0, 0, 0, 16),
-            BackColor = DarkTheme.Raised
-        };
-        section.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        section.Paint += (_, e) => {
-            using var border = new Pen(DarkTheme.Border);
-            e.Graphics.DrawRectangle(border, 0, 0, section.Width - 1, section.Height - 1);
-        };
+    private static void CreateSection(TableLayoutPanel parent, string title, params Control[] content) {
+        TableLayoutPanel section = DialogLayout.FillColumn();
+        section.AutoSize = true;
+        section.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        section.Padding = new Padding(18);
+        section.Margin = new Padding(0, 0, 0, 16);
+        section.BackColor = DarkTheme.Raised;
+        section.Paint += (_, e) => DarkTheme.DrawBorder(e.Graphics, section.ClientRectangle, DarkTheme.Border);
 
         parent.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         parent.Controls.Add(section, 0, parent.RowCount++);
-        AddSectionRow(section, new Label {
+        Control heading = new Label {
             Text = title,
             Font = sectionTitleFont,
             AutoSize = true
-        });
-        return section;
-    }
-
-    private static void AddSectionRow(TableLayoutPanel section, Control control) {
-        control.Dock = DockStyle.Fill;
-        control.Margin = new Padding(0, 0, 0, 12);
-        section.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        section.Controls.Add(control, 0, section.RowCount++);
+        };
+        foreach (Control control in content.Prepend(heading)) {
+            control.Dock = DockStyle.Fill;
+            control.Margin = new Padding(0, 0, 0, 12);
+            section.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            section.Controls.Add(control, 0, section.RowCount++);
+        }
     }
 }

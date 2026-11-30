@@ -1,54 +1,30 @@
-using System.Diagnostics;
-
 namespace ReShadeCentralized;
 
 public sealed partial class MainForm {
-    private readonly GamesGrid gamesGrid = new() {
-        Dock = DockStyle.Fill,
-        ReadOnly = true,
-        AllowUserToAddRows = false,
-        AllowUserToDeleteRows = false,
-        MultiSelect = false,
-        SelectionMode = DataGridViewSelectionMode.FullRowSelect,
-        AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.DisplayedCells,
-        RowHeadersVisible = false
-    };
+    private readonly GamesGrid gamesGrid = new();
 
     private CancellationTokenSource? gameWarningRefreshCancellation;
+    private bool HasSelectedGame() => gamesGrid.SelectedRows.Count > 0;
 
     private void BuildGames() {
         TableLayoutPanel layout = CreatePage("Games");
-        FlowLayoutPanel commands = CreateCommandBar();
-        commands.Controls.Add(CreateActionButton(
-            "Install game...", () => ShowGameDialogAsync("Installing game"), primary: true));
-        commands.Controls.Add(CreateActionButton(
-            "Repair / edit...", EditSelectedAsync,
-            isAvailable: () => gamesGrid.SelectedRows.Count > 0));
-        commands.Controls.Add(CreateActionButton(
-            "Unregister", OnRemoveSelectedAsync,
-            isAvailable: () => gamesGrid.SelectedRows.Count > 0));
-        commands.Controls.Add(CreateActionButton(
-            "Open profile", () => OpenFolder(GetSelectedGame().Directory),
-            isAvailable: () => gamesGrid.SelectedRows.Count > 0));
-        commands.Controls.Add(CreateActionButton(
-            "Open game folder", OnOpenGameFolderAsync,
-            isAvailable: () => gamesGrid.SelectedRows.Count > 0
+        FlowLayoutPanel commands = DialogLayout.CommandBar(
+            CreateActionButton("Install game...", () => ShowGameDialogAsync("Installing game"), primary: true),
+            CreateActionButton("Repair / edit...", EditSelectedAsync, isAvailable: HasSelectedGame),
+            CreateActionButton("Unregister", OnRemoveSelectedAsync, isAvailable: HasSelectedGame),
+            CreateActionButton("Open profile", () => OpenFolder(GetSelectedGame().Directory),
+                isAvailable: HasSelectedGame),
+            CreateActionButton("Open game folder", OnOpenGameFolderAsync, isAvailable: () => HasSelectedGame()
                 && gamesGrid.SelectedRows[0].Cells["Executable"].Value is string executable
                 && Path.IsPathFullyQualified(executable)));
 
         gamesGrid.SelectionChanged += (_, _) => UpdateActionAvailability();
         gamesGrid.DataBindingComplete += (_, _) => UpdateActionAvailability();
         Activated += async (_, _) => {
-            if (tabs.SelectedIndex == 0)
+            if (tabs.SelectedIndex == GamesTabIndex)
                 await RefreshGameWarningsAsync();
         };
         FormClosed += (_, _) => gameWarningRefreshCancellation?.Cancel();
-        tabs.SelectedIndexChanged += async (_, _) => {
-            if (tabs.SelectedIndex == 0)
-                await RefreshGameWarningsAsync();
-            else
-                gameWarningRefreshCancellation?.Cancel();
-        };
 
         layout.Controls.Add(commands, 0, 0);
         layout.Controls.Add(gamesGrid, 0, 1);
@@ -56,16 +32,9 @@ public sealed partial class MainForm {
         gamesGrid.Resize += (_, _) => PositionStorageLoading();
         gamesGrid.ColumnHeadersHeightChanged += (_, _) => PositionStorageLoading();
         PositionStorageLoading();
-        gamesGrid.Margin = Padding.Empty;
-
         gamesGrid.CellDoubleClick += async (_, e) => {
-            if (e.RowIndex >= 0) {
-                try {
-                    await EditSelectedAsync();
-                } catch (Exception error) {
-                    ReportError(error);
-                }
-            }
+            if (e.RowIndex >= 0)
+                await RunUiActionAsync(EditSelectedAsync);
         };
     }
 
@@ -99,38 +68,27 @@ public sealed partial class MainForm {
     private async Task OnRemoveSelectedAsync() {
         GameProfile game = GetSelectedGame();
 
-        if (MessageBox.Show(
-            this,
-            "Unregister " + game.Name + "?\n\nClose the game first. This removes its verified injector and config links " +
+        if (!ConfirmWarning(
+                "Unregister " + game.Name + "?\n\nClose the game first. This removes its verified injector and config links " +
                 "from the game folder, and deletes its selected and default presets inside its central profile.\n\n" +
                 "External presets, other profile files, local shaders and shared runtimes are kept. " +
                 "Files changed by other tools are preserved and reported.",
-            "Unregister ReShade",
-            MessageBoxButtons.OKCancel,
-            MessageBoxIcon.Warning,
-            MessageBoxDefaultButton.Button2) == DialogResult.OK) {
-            await RunOperationAsync(
-                "Unregistering game",
-                async cancellationToken => {
-                    UnregisterResult result = await games.UnregisterAsync(game.Id, cancellationToken);
-                    foreach (string path in result.PreservedFiles) {
-                        WriteLog(
-                            "Preserved file; deletion was outside the unregister scope or could not be validated: " + path);
-                    }
+                "Unregister ReShade", MessageBoxButtons.OKCancel))
+            return;
 
-                    if (result.PreservedFiles.Count > 0) {
-                        MessageBox.Show(
-                            this,
-                            "The game was unregistered. These files were kept because they are external, shared, " +
-                                "changed, or could not be safely validated:\n\n" +
-                                string.Join("\n", result.PreservedFiles) +
-                                "\n\nA retained injector or game config may still load ReShade. Review those files before launching the game.",
-                            "Unregister: files preserved",
-                            MessageBoxButtons.OK,
-                            MessageBoxIcon.Warning);
-                    }
-                });
-        }
+        await RunOperationAsync("Unregistering game", async cancellationToken => {
+            UnregisterResult result = await games.UnregisterAsync(game.Id, cancellationToken);
+            foreach (string path in result.PreservedFiles)
+                WriteLog("Preserved file; deletion was outside the unregister scope or could not be validated: " + path);
+
+            if (result.PreservedFiles.Count > 0) {
+                MessageBox.Show(this,
+                    "The game was unregistered. These files were kept because they are external, shared, " +
+                    "changed, or could not be safely validated:\n\n" + string.Join("\n", result.PreservedFiles) +
+                    "\n\nA retained injector or game config may still load ReShade. Review those files before launching the game.",
+                    "Unregister: files preserved", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        });
     }
 
     private Task OnOpenGameFolderAsync() {
@@ -163,27 +121,15 @@ public sealed partial class MainForm {
         string Executable);
 
     private void ApplyGames(List<GameDisplayRow> rows) {
-        if (gamesGrid.DataSource is not List<GameDisplayRow> current) {
-            gamesGrid.DataSource = rows;
-            return;
-        }
-
-        if (current.SequenceEqual(rows))
+        var current = gamesGrid.DataSource as List<GameDisplayRow>;
+        if (current?.SequenceEqual(rows) == true)
             return;
 
         static string? GameId(DataGridViewRow row) => (row.DataBoundItem as GameDisplayRow)?.Id;
-
-        GridViewport viewport = GridViewport.Capture(gamesGrid, GameId);
+        GridViewport? viewport = current == null ? null : GridViewport.Capture(gamesGrid, GameId);
         gamesGrid.DataSource = rows;
-        viewport.Restore(gamesGrid, GameId);
+        viewport?.Restore(gamesGrid, GameId);
     }
-
-    private static List<GameDisplayRow> PrepareGames(
-        ManagerState? state,
-        CancellationToken cancellationToken,
-        IProgress<StorageLoadProgress>? progress,
-        IReadOnlyList<ShaderPackage> packages) =>
-        PrepareGamesWithInventory(state, cancellationToken, progress, packages, inventory: null).Rows;
 
     private static (List<GameDisplayRow> Rows, IReadOnlyDictionary<string, string>? PackageSources)
         PrepareGamesWithInventory(
@@ -194,11 +140,12 @@ public sealed partial class MainForm {
         ShaderInventory? inventory,
         IReadOnlyDictionary<string, string>? knownSources = null) {
         int gameCount = state?.Games.Count ?? 0;
-        progress?.Report(new("Checking games", 0, gameCount));
+        const string phase = "Checking games";
+        progress?.Report(new(phase, 0, gameCount));
         if (state == null || gameCount == 0)
             return ([], null);
 
-        var reportWatch = progress == null ? null : Stopwatch.StartNew();
+        Action<int, int>? reportProgress = StorageLoadProgress.ThrottledReporter(progress, phase);
         var games = new List<GameDisplayRow>(gameCount);
         IReadOnlySet<string>? installedEffects = inventory?.InstalledEffects;
         IReadOnlyDictionary<string, string>? packageSources = knownSources;
@@ -207,9 +154,7 @@ public sealed partial class MainForm {
             try {
                 installedEffects ??= PresetShaderCheck.InstalledEffects(state, cancellationToken);
                 packageSources ??= PresetShaderCheck.PackageSources(state, packages, cancellationToken);
-            } catch (Exception error) when (
-                error is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException or
-                NotSupportedException or System.Security.SecurityException) {
+            } catch (Exception error) when (error is InvalidDataException || LocalFiles.IsPathError(error)) {
                 shaderInspectionError = "Unable to check central shader packages: " + error.Message;
             }
         }
@@ -228,10 +173,7 @@ public sealed partial class MainForm {
                 game.Architecture == CpuArchitecture.X86 ? "32-bit" : "64-bit",
                 game.Executable));
 
-            if (reportWatch != null && (reportWatch.ElapsedMilliseconds >= 100 || games.Count == gameCount)) {
-                progress?.Report(new("Checking games", games.Count, gameCount));
-                reportWatch.Restart();
-            }
+            reportProgress?.Invoke(games.Count, gameCount);
         }
 
         return (games, packageSources);

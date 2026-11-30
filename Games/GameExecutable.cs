@@ -16,12 +16,12 @@ public static class PortableExecutable {
                 return null;
 
             using FileStream stream = OpenGame(executable);
-            using var reader = new PEReader(stream);
+            using var reader = new PEReader(stream, PEStreamOptions.LeaveOpen);
             PEHeaders headers = reader.PEHeaders;
             if (GameImage(headers) == null)
                 return null;
 
-            architecture = headers.CoffHeader.Machine == Machine.Amd64 ? CpuArchitecture.X64 : CpuArchitecture.X86;
+            architecture = Architecture(headers, executable);
             return executable;
         } catch (Exception error) when (IsGameReadError(error)) {
             return null;
@@ -54,7 +54,6 @@ public static class PortableExecutable {
             StringComparison.OrdinalIgnoreCase))
             return null;
 
-        // Check each parent before entering it so links cannot redirect inspection to another location.
         string parent = root;
         foreach (string part in parts[..^1]) {
             parent = Path.Combine(parent, part);
@@ -75,9 +74,8 @@ public static class PortableExecutable {
         && headers.CoffHeader.Characteristics.HasFlag(Characteristics.ExecutableImage)
         && !headers.CoffHeader.Characteristics.HasFlag(Characteristics.Dll) ? headers.PEHeader : null;
 
-    internal static bool IsGameReadError(Exception error) => error is IOException or InvalidDataException
-        or UnauthorizedAccessException or BadImageFormatException or ArgumentException or NotSupportedException
-        or System.Security.SecurityException;
+    internal static bool IsGameReadError(Exception error) =>
+        error is InvalidDataException or BadImageFormatException || LocalFiles.IsPathError(error);
 
     public static CpuArchitecture Architecture(string path) {
         using FileStream stream = File.OpenRead(path);

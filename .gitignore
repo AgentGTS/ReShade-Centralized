@@ -1,4 +1,3 @@
-# IDE and build output
 .vs/
 .vscode/
 .idea/
@@ -10,11 +9,9 @@
 *.sln.docstates
 *.log
 
-# Local verification and release output
 .validation/
 /release/
 
-# Portable application data
 Backups/
 Downloads/
 Recovery/

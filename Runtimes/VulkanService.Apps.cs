@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-
 namespace ReShadeCentralized;
 
 public sealed record VulkanAppEntry(string Path, string Executable);
@@ -28,8 +26,7 @@ public sealed partial class VulkanService {
         var unavailableExecutables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (enabledByView != null) {
             var checkedViews = new HashSet<string>();
-            foreach (GameProfile game in state.Games.Where(game => game.Api == RenderApi.Vulkan
-                && (selectedGame == null || game.Id == selectedGame.Id))) {
+            foreach (GameProfile game in VulkanGames(state).Where(game => selectedGame == null || game.Id == selectedGame.Id)) {
                 string view = ViewFor(game.Architecture);
                 bool known = enabledByView.TryGetValue(view, out RegisteredLayer? layer);
                 if (checkedViews.Add(view) && (!known || layer != null && !IsEnabled(layer))) {
@@ -47,7 +44,7 @@ public sealed partial class VulkanService {
                     unavailableExecutables.Add(game.Executable);
             }
         } else {
-            var managed = state.Games.Where(game => game.Api == RenderApi.Vulkan)
+            var managed = VulkanGames(state)
                 .Select(game => LocalFiles.NormalizePath(game.Executable))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (managed.Count != 0) {
@@ -66,11 +63,10 @@ public sealed partial class VulkanService {
             .Distinct(StringComparer.OrdinalIgnoreCase);
 
         foreach (string path in paths) {
-            if (!layers.Any(layer => SameAbsolutePath(path, layer.Manifest.AppsPath)))
+            if (!IsRegisteredAppList(layers, path))
                 throw new IOException("Cannot verify the registered Vulkan application list; preserving it: " + path);
 
-            var (document, original, hash) = ReadEditableAppList(path);
-            var applications = original.ToList();
+            var list = new EditableAppList(path);
             VulkanAppEntry[] desiredHere = desired.Where(entry => LocalFiles.Same(entry.Path, path)).ToArray();
             var desiredExecutables = desiredHere.Select(entry => LocalFiles.NormalizePath(entry.Executable))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -81,25 +77,19 @@ public sealed partial class VulkanService {
                 if (keep)
                     nextOwned.Add(entry);
                 else
-                    applications.RemoveAll(application => LocalFiles.Same(application, entry.Executable));
+                    list.Applications.RemoveAll(application => LocalFiles.Same(application, entry.Executable));
             }
 
-            var enrolled = applications.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var enrolled = list.Applications.ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (VulkanAppEntry entry in desiredHere) {
                 if (enrolled.Add(entry.Executable)) {
-                    applications.Add(entry.Executable);
+                    list.Applications.Add(entry.Executable);
                     nextOwned.Add(entry);
                 }
             }
 
-            if (!original.SequenceEqual(applications)) {
-                document.Set("", "Apps", IniDocument.Join(applications));
-                bool written = hash != null
-                    ? transaction.RewriteIfUnchanged(path, hash, document.ToString())
-                    : transaction.WriteTextIfAbsent(path, document.ToString());
-                if (!written)
-                    throw new IOException("Vulkan application list changed during the operation; preserving it: " + path);
-            }
+            if (!list.Save(transaction))
+                throw new IOException("Vulkan application list changed during the operation; preserving it: " + path);
         }
 
         state.OwnedVulkanApps = nextOwned.Distinct().ToList();
@@ -119,15 +109,12 @@ public sealed partial class VulkanService {
         if (owned.Length == 0)
             return;
 
-        string[] registeredLists;
+        List<RegisteredLayer> layers;
         try {
-            registeredLists = RegisteredLayers()
-                .Select(layer => layer.Manifest.AppsPath)
-                .ToArray();
+            layers = RegisteredLayers();
         } catch (Exception error) when (IsLayerInspectionError(error)) {
-            foreach (VulkanAppEntry entry in owned) {
+            foreach (VulkanAppEntry entry in owned)
                 result.PreservedFiles.Add(entry.Path);
-            }
 
             return;
         }
@@ -139,41 +126,32 @@ public sealed partial class VulkanService {
         }
 
         foreach (string path in owned.Select(entry => entry.Path).Distinct(StringComparer.OrdinalIgnoreCase)) {
-            if (!registeredLists.Any(registered => SameAbsolutePath(path, registered))) {
+            if (!IsRegisteredAppList(layers, path)) {
                 result.PreservedFiles.Add(path);
                 continue;
             }
 
-            IniDocument document;
-            string[] applications;
-            string? hash;
+            EditableAppList list;
             try {
-                (document, applications, hash) = ReadEditableAppList(path);
-                if (hash == null)
-                    continue;
-            } catch (Exception error) when (error is IOException
-                or InvalidDataException
-                or UnauthorizedAccessException
-                or ArgumentException
-                or NotSupportedException
-                or System.Security.SecurityException) {
+                list = new EditableAppList(path);
+            } catch (Exception error) when (error is InvalidDataException || LocalFiles.IsPathError(error)) {
                 PreserveForRetry(path);
                 continue;
             }
 
-            string[] remaining = applications.Where(application =>
-                !SameAbsolutePath(application, game.Executable))
-                .ToArray();
-            if (remaining.Length != applications.Length) {
-                document.Set("", "Apps", IniDocument.Join(remaining));
-                if (!transaction.RewriteIfUnchanged(path, hash, document.ToString()))
-                    PreserveForRetry(path);
-            }
+            list.Applications.RemoveAll(application => SameAbsolutePath(application, game.Executable));
+            if (!list.Save(transaction))
+                PreserveForRetry(path);
         }
 
         state.OwnedVulkanApps.RemoveAll(entry =>
             SameAbsolutePath(entry.Executable, game.Executable) && !retryable.Contains(entry.Path));
     }
+
+    private static string AppListPath(string directory) => Path.Combine(directory, "ReShadeApps.ini");
+
+    private static bool IsRegisteredAppList(IEnumerable<RegisteredLayer> layers, string path) =>
+        layers.Any(layer => SameAbsolutePath(path, layer.Manifest.AppsPath));
 
     private static bool SameAbsolutePath(string? first, string? second) {
         try {
@@ -188,21 +166,39 @@ public sealed partial class VulkanService {
     }
 
     private static string[] ReadAppEntries(string path) => File.Exists(path)
-        ? ReadAppEntries(new IniDocument(
-            ConfigurationService.ReadConfigurationText(ConfigurationService.ReadConfigurationBytes(path))))
-        : [];
+        ? ReadAppEntries(ConfigurationService.ReadConfiguration(path)) : [];
 
     private static string[] ReadAppEntries(IniDocument document) => IniDocument.Split(document.Get("", "Apps"));
 
-    private static (IniDocument Document, string[] Applications, string? Hash) ReadEditableAppList(string path) {
-        LocalFiles.CheckParents(path);
-        if (LocalFiles.Link(path) != null || Directory.Exists(path))
-            throw new IOException("Application list is not a regular file: " + path);
+    private sealed class EditableAppList {
+        private readonly string path;
+        private readonly string[] original;
+        private readonly string? hash;
+        private readonly IniDocument document;
+        public List<string> Applications { get; }
 
-        bool exists = File.Exists(path);
-        byte[] contents = exists ? ConfigurationService.ReadConfigurationBytes(path) : [];
-        var document = new IniDocument(ConfigurationService.ReadConfigurationText(contents));
-        string? hash = exists ? Convert.ToHexString(SHA256.HashData(contents)) : null;
-        return (document, ReadAppEntries(document), hash);
+        public EditableAppList(string path) {
+            LocalFiles.CheckParents(path);
+            if (LocalFiles.Link(path) != null || Directory.Exists(path))
+                throw new IOException("Application list is not a regular file: " + path);
+
+            this.path = path;
+            bool exists = File.Exists(path);
+            byte[] contents = exists ? ConfigurationService.ReadConfigurationBytes(path) : [];
+            document = ConfigurationService.ParseConfiguration(contents);
+            hash = exists ? LocalFiles.HashBytes(contents) : null;
+            original = ReadAppEntries(document);
+            Applications = [.. original];
+        }
+
+        public bool Save(FileTransaction transaction) {
+            if (original.SequenceEqual(Applications))
+                return true;
+
+            document.Set("", "Apps", IniDocument.Join(Applications));
+            string text = document.ToString();
+            return hash == null ? transaction.WriteTextIfAbsent(path, text)
+                : transaction.RewriteIfUnchanged(path, hash, text);
+        }
     }
 }

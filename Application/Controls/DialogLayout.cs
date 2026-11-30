@@ -1,7 +1,30 @@
 namespace ReShadeCentralized;
 
 internal static class DialogLayout {
-    public static TableLayoutPanel Table(Form form) {
+    public static TableLayoutPanel FillTable(int columns, params RowStyle[] rows) {
+        var table = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = columns, RowCount = rows.Length };
+        foreach (RowStyle row in rows)
+            table.RowStyles.Add(row);
+        return table;
+    }
+
+    public static TableLayoutPanel FillColumn(params RowStyle[] rows) {
+        TableLayoutPanel table = FillTable(1, rows);
+        table.ColumnStyles.Add(new(SizeType.Percent, 100));
+        return table;
+    }
+
+    public static TextBox ReadOnlyText(string? accessibleName = null) => new() {
+        AccessibleName = accessibleName,
+        Multiline = true,
+        ReadOnly = true,
+        WordWrap = true,
+        ScrollBars = ScrollBars.Vertical,
+        Dock = DockStyle.Fill,
+        Margin = Padding.Empty
+    };
+
+    public static TableLayoutPanel Table(Form form, bool attach = true) {
         form.StartPosition = FormStartPosition.CenterParent;
         form.MinimizeBox = false;
         form.MaximizeBox = false;
@@ -9,16 +32,13 @@ internal static class DialogLayout {
         form.AutoScaleMode = AutoScaleMode.Dpi;
         form.Font = DarkTheme.BodyFont;
 
-        var table = new TableLayoutPanel {
-            Dock = DockStyle.Fill,
-            ColumnCount = 2,
-            Padding = new Padding(24),
-            AutoSize = true
-        };
-
+        TableLayoutPanel table = FillTable(2);
+        table.Padding = new Padding(24);
+        table.AutoSize = true;
         table.ColumnStyles.Add(new(SizeType.Absolute, 145));
         table.ColumnStyles.Add(new(SizeType.Percent, 100));
-        form.Controls.Add(table);
+        if (attach)
+            form.Controls.Add(table);
         return table;
     }
 
@@ -116,30 +136,31 @@ internal static class DialogLayout {
         return dialog.ShowDialog(owner) == DialogResult.OK ? dialog.FileName : null;
     }
 
-    public static Button Buttons(TableLayoutPanel table, Form form, string accept) {
+    public static FlowLayoutPanel CommandBar(params Control[] controls) {
         var buttons = new FlowLayoutPanel {
-            FlowDirection = FlowDirection.RightToLeft,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             WrapContents = false,
             Dock = DockStyle.Fill,
-            Margin = new Padding(0, 16, 0, 0)
+            Margin = Padding.Empty
         };
+        buttons.Controls.AddRange(controls);
+        return buttons;
+    }
 
-        var ok = new FlatButton(accept, primary: true) {
-            DialogResult = DialogResult.OK
-        };
-
-        var cancel = new FlatButton("Cancel") {
-            DialogResult = DialogResult.Cancel
-        };
-
-        buttons.Controls.Add(ok);
-        buttons.Controls.Add(cancel);
-        Row(table, "", buttons);
+    public static FlowLayoutPanel Buttons(Form form, string accept) {
+        var ok = new FlatButton(accept, primary: true) { DialogResult = DialogResult.OK };
+        var cancel = new FlatButton("Cancel") { DialogResult = DialogResult.Cancel };
+        FlowLayoutPanel buttons = CommandBar(ok, cancel);
+        buttons.FlowDirection = FlowDirection.RightToLeft;
         form.AcceptButton = ok;
         form.CancelButton = cancel;
+        return buttons;
+    }
+
+    public static Button Buttons(TableLayoutPanel table, Form form, string accept) {
+        Row(table, "", Buttons(form, accept));
         DarkTheme.Apply(form);
-        return ok;
+        return (Button)form.AcceptButton!;
     }
 }

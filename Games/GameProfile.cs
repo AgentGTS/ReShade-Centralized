@@ -26,6 +26,9 @@ public sealed class GameProfile {
     public string Directory { get; set; } = "";
     public List<OwnedLink> Links { get; set; } = [];
 
+    internal bool HasDefinedRenderSettings() =>
+        Enum.IsDefined(Api) && Enum.IsDefined(Build) && Enum.IsDefined(Architecture);
+
     public GameProfile Clone() {
         var copy = (GameProfile)MemberwiseClone();
         copy.Links = [.. Links];
@@ -36,11 +39,9 @@ public sealed class GameProfile {
 public sealed record OwnedLink(string Path, string Target);
 
 public static class ProfilePaths {
-    public static string DirectoryFor(ManagerState state, GameProfile game, string? executable = null) {
-        if (game.Directory.Length > 0)
-            return game.Directory;
+    public static string DirectoryFor(ManagerState state, GameProfile game, string? executable = null) =>
+        game.Directory.Length > 0 ? game.Directory : DirectoryFor(state.Paths, executable ?? game.Executable, game.Id);
 
-        string name = Path.GetFileNameWithoutExtension(executable ?? game.Executable);
-        return LocalFiles.Contained(state.Paths.Profiles, name + "_" + game.Id);
-    }
+    internal static string DirectoryFor(CentralPaths paths, string executable, string id) =>
+        LocalFiles.Contained(paths.Profiles, Path.GetFileNameWithoutExtension(executable) + "_" + id);
 }

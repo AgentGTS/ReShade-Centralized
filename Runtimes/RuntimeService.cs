@@ -83,7 +83,7 @@ public sealed class RuntimeService(Downloads downloads) {
 
     internal static string? ProductVersion(FileVersionInfo file) => file.ProductVersion?.Split('+', 2)[0];
 
-    internal async Task<string> StageAsync(
+    internal async Task<string?> StageAsync(
         string staging,
         IProgress<string>? progress,
         CancellationToken cancellationToken) {
@@ -95,11 +95,14 @@ public sealed class RuntimeService(Downloads downloads) {
         foreach ((RuntimeBuild build, var link) in links) {
             string installer = Path.Combine(staging, build + ".exe");
             await downloads.FileAsync(link.Url, installer, progress, cancellationToken, SafeArchive.MaximumInstallerBytes);
-            SafeArchive.ExtractInstaller(installer, Path.Combine(staging, build.ToString()), cancellationToken);
+            SafeArchive.ExtractInstaller(installer, BuildDirectory(staging, build), cancellationToken);
         }
 
+        progress?.Report("Validating and deploying both runtime builds\u2026");
         return version;
     }
+
+    internal static string BuildDirectory(string staging, RuntimeBuild build) => Path.Combine(staging, build.ToString());
 
     public static void Deploy(
         string staging,
@@ -109,12 +112,12 @@ public sealed class RuntimeService(Downloads downloads) {
         string? officialVersion = null) {
         var versions = Builds.ToDictionary(
             build => build,
-            build => ValidatePayload(Path.Combine(staging, build.ToString()), build));
+            build => ValidatePayload(BuildDirectory(staging, build), build));
         if (officialVersion != null && versions.Values.Any(version => version != officialVersion))
             throw new InvalidDataException("Downloaded runtime version does not match its official link.");
 
         foreach ((RuntimeBuild build, string version) in versions) {
-            string source = Path.Combine(staging, build.ToString());
+            string source = BuildDirectory(staging, build);
             string destination = state.Paths.Binaries(build);
             state.RuntimeVersions[build] = version;
             foreach (string name in PayloadFiles) {
@@ -131,16 +134,13 @@ public sealed class RuntimeService(Downloads downloads) {
 
                 string incomingHash = LocalFiles.Hash(incoming, cancellationToken);
                 string? currentHash = exists ? LocalFiles.Hash(target, cancellationToken) : null;
-                if (string.Equals(currentHash, incomingHash, StringComparison.OrdinalIgnoreCase)) {
-                    state.RuntimeHashes[target] = incomingHash;
-                    continue;
+                if (!StringComparer.OrdinalIgnoreCase.Equals(currentHash, incomingHash)) {
+                    string? expected = exists ? state.RuntimeHashes.GetValueOrDefault(target) : null;
+                    if (!StringComparer.OrdinalIgnoreCase.Equals(expected, currentHash)
+                        || transaction.CopyValidated(incoming, target, expected, cancellationToken, incomingHash) == null)
+                        throw new IOException("A modified or unmanaged file occupies the central runtime path: " +
+                            target + ". Back it up or move it elsewhere before retrying.");
                 }
-
-                string? expected = exists ? state.RuntimeHashes.GetValueOrDefault(target) : null;
-                if (!string.Equals(expected, currentHash, StringComparison.OrdinalIgnoreCase)
-                    || transaction.CopyValidated(incoming, target, expected, cancellationToken, incomingHash) == null)
-                    throw new IOException("A modified or unmanaged file occupies the central runtime path: " +
-                        target + ". Back it up or move it elsewhere before retrying.");
 
                 state.RuntimeHashes[target] = incomingHash;
             }
@@ -150,22 +150,20 @@ public sealed class RuntimeService(Downloads downloads) {
 
 public sealed class RuntimeInstaller(CentralStorage storage, VulkanService vulkan, Downloads downloads) {
     public Task UpdateRuntimeAsync(IProgress<string>? progress, CancellationToken cancellationToken) =>
-        DeployAsync("Update official ReShade runtimes", async staging => {
-            string version = await new RuntimeService(downloads).StageAsync(staging, progress, cancellationToken);
-            progress?.Report("Validating and deploying both runtime builds\u2026");
-            return version;
-        }, cancellationToken);
+        DeployAsync("Update official ReShade runtimes",
+            staging => new RuntimeService(downloads).StageAsync(staging, progress, cancellationToken), cancellationToken);
 
     public Task ImportRuntimeAsync(
         string standardInstaller,
         string addonInstaller,
         CancellationToken cancellationToken) =>
         DeployAsync("Import official ReShade installers", staging => {
-            SafeArchive.ExtractInstaller(
-                standardInstaller, Path.Combine(staging, RuntimeBuild.Standard.ToString()), cancellationToken);
-            SafeArchive.ExtractInstaller(
-                addonInstaller, Path.Combine(staging, RuntimeBuild.FullAddon.ToString()), cancellationToken);
+            Extract(standardInstaller, RuntimeBuild.Standard);
+            Extract(addonInstaller, RuntimeBuild.FullAddon);
             return Task.FromResult<string?>(null);
+
+            void Extract(string installer, RuntimeBuild build) =>
+                SafeArchive.ExtractInstaller(installer, RuntimeService.BuildDirectory(staging, build), cancellationToken);
         }, cancellationToken);
 
     private Task DeployAsync(string description, Func<string, Task<string?>> stage, CancellationToken cancellationToken) =>

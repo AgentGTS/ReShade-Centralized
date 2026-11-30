@@ -10,8 +10,7 @@ internal enum ApiCheckState {
     Warning
 }
 
-internal sealed class ApiCheckIcon : Control {
-    private readonly System.Windows.Forms.Timer animation = new() { Interval = 80 };
+internal sealed class ApiCheckIcon : AnimatedControl {
     private int angle;
     private ApiCheckState state;
 
@@ -21,7 +20,7 @@ internal sealed class ApiCheckIcon : Control {
         set {
             state = value;
             angle = 0;
-            animation.Enabled = Visible && state == ApiCheckState.Checking;
+            UpdateAnimation();
 
             AccessibleDescription = state switch {
                 ApiCheckState.Ready => "Ready to check",
@@ -33,46 +32,21 @@ internal sealed class ApiCheckIcon : Control {
         }
     }
 
-    public ApiCheckIcon() {
+    public ApiCheckIcon() : base(80, ControlStyles.SupportsTransparentBackColor) {
         Size = new Size(16, 16);
-        TabStop = false;
         AccessibleName = "Graphics API check status";
         AccessibleRole = AccessibleRole.Graphic;
-        SetStyle(
-            ControlStyles.UserPaint
-            | ControlStyles.AllPaintingInWmPaint
-            | ControlStyles.OptimizedDoubleBuffer
-            | ControlStyles.SupportsTransparentBackColor,
-            true);
         BackColor = Color.Transparent;
         State = ApiCheckState.Ready;
-
-        animation.Tick += (_, _) => {
-            angle = (angle + 30) % 360;
-            Invalidate();
-        };
     }
 
-    protected override void OnVisibleChanged(EventArgs e) {
-        base.OnVisibleChanged(e);
-        animation.Enabled = Visible && state == ApiCheckState.Checking;
-    }
+    protected override bool WantsAnimation => state == ApiCheckState.Checking;
+    protected override void AdvanceAnimation() => angle = (angle + 30) % 360;
 
     protected override void OnPaint(PaintEventArgs e) {
         base.OnPaint(e);
         StatusIcon.Draw(e.Graphics, ClientRectangle, ForeColor, state, angle);
     }
-
-    protected override void Dispose(bool disposing) {
-        if (disposing)
-            animation.Dispose();
-        base.Dispose(disposing);
-    }
-}
-
-internal static class WarningIcon {
-    public static void Draw(Graphics graphics, Rectangle bounds, Color color) =>
-        StatusIcon.Draw(graphics, bounds, color, ApiCheckState.Warning);
 }
 
 internal static class StatusIcon {
@@ -90,11 +64,7 @@ internal static class StatusIcon {
                 bounds.Left + ((bounds.Width - (16 * scale)) / 2),
                 bounds.Top + ((bounds.Height - (16 * scale)) / 2));
             graphics.ScaleTransform(scale, scale);
-            using var pen = new Pen(color, 1.5f) {
-                StartCap = LineCap.Round,
-                EndCap = LineCap.Round,
-                LineJoin = LineJoin.Round
-            };
+            using Pen pen = DarkTheme.RoundedPen(color, 1.5f);
             using var fill = new SolidBrush(color);
             switch (state) {
                 case ApiCheckState.Ready:

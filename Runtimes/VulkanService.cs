@@ -20,7 +20,7 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
     private sealed class LayerManifest(string path, string library) {
         private CpuArchitecture? architecture;
 
-        public string AppsPath { get; } = Path.Combine(Path.GetDirectoryName(path)!, "ReShadeApps.ini");
+        public string AppsPath { get; } = AppListPath(Path.GetDirectoryName(path)!);
         public CpuArchitecture Architecture => architecture ??= PortableExecutable.Architecture(library);
     }
 
@@ -46,8 +46,7 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
         bool recognized = Path.GetFileName(path).Contains("reshade", StringComparison.OrdinalIgnoreCase);
         try {
             if (File.Exists(path)) {
-                using var manifest = JsonDocument.Parse(ConfigurationService.ReadConfigurationText(
-                    ConfigurationService.ReadConfigurationBytes(path)));
+                using var manifest = JsonDocument.Parse(ConfigurationService.ReadConfigurationText(path));
                 if (manifest.RootElement.TryGetProperty("layer", out JsonElement layer)
                     && layer.TryGetProperty("name", out JsonElement name)
                     && name.GetString() == "VK_LAYER_reshade") {
@@ -56,15 +55,11 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
                 }
             }
         } catch (Exception error) when (IsLayerInspectionError(error)) {
-            // An uncertain ReShade registration must not be replaced with a competing layer.
             if (recognized)
                 throw new InvalidDataException("Check the existing Vulkan layer: " + path, error);
         }
 
-        if (recognized)
-            throw new InvalidDataException("Check the existing Vulkan layer: " + path);
-
-        return null;
+        return recognized ? throw new InvalidDataException("Check the existing Vulkan layer: " + path) : null;
     }
 
     private static string ReadLayerLibrary(string manifest, JsonElement layer) {
@@ -78,8 +73,10 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
     }
 
     private static bool MatchesArchitecture(RegisteredLayer layer, string view) =>
-        layer.Registration.View == view && layer.Manifest.Architecture ==
-            (view == "32" ? CpuArchitecture.X86 : CpuArchitecture.X64);
+        layer.Registration.View == view && ViewFor(layer.Manifest.Architecture) == view;
+
+    private static RegisteredLayer[] LayersInView(IEnumerable<RegisteredLayer> layers, string view) =>
+        layers.Where(layer => MatchesArchitecture(layer, view)).ToArray();
 
     private bool IsEnabled(RegisteredLayer layer) =>
         layer.Registration.Kind == "Implicit" && registry.Read(layer.Registration) == 0;
@@ -89,71 +86,68 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
         if (state == null)
             return new(false, missing, []);
 
-        var consumers = state.Games.Where(game => game.Api == RenderApi.Vulkan)
-            .Select(game => game.Executable)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var consumers = VulkanGames(state).Select(game => game.Executable).ToHashSet(StringComparer.OrdinalIgnoreCase);
         try {
             List<RegisteredLayer> layers = RegisteredLayers();
             var nonVulkan = state.Games.Where(game => game.Api != RenderApi.Vulkan)
                 .Select(game => LocalFiles.NormalizePath(game.Executable))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (string path in layers.Select(layer => layer.Manifest.AppsPath).Distinct(StringComparer.OrdinalIgnoreCase)) {
-                foreach (string application in ReadAppEntries(path)) {
-                    if (nonVulkan.Count == 0 || !nonVulkan.Contains(LocalFiles.NormalizePath(application)))
-                        consumers.Add(application);
-                }
+            IEnumerable<string> appLists = layers.Select(layer => layer.Manifest.AppsPath)
+                .Distinct(StringComparer.OrdinalIgnoreCase);
+            foreach (string application in appLists.SelectMany(ReadAppEntries)) {
+                if (string.IsNullOrWhiteSpace(application))
+                    continue;
+
+                if (nonVulkan.Count == 0 || NormalizeConsumerPath(application) is not { } path || !nonVulkan.Contains(path))
+                    consumers.Add(application);
             }
 
-            string[] applications = consumers.Order(StringComparer.OrdinalIgnoreCase).ToArray();
             foreach (string view in LayerViews) {
-                RegisteredLayer[] existing = layers.Where(layer => MatchesArchitecture(layer, view)).ToArray();
+                RegisteredLayer[] existing = LayersInView(layers, view);
                 if (existing.Length == 0)
-                    return new(false, missing, applications);
+                    return Report(false, missing);
 
                 if (!existing.Any(IsEnabled))
-                    return new(false, DisabledLayer, applications);
+                    return Report(false, DisabledLayer);
             }
 
             bool external = layers.Any(layer => !OwnsRegistration(state, layer.Registration));
-            string message = external
+            return Report(true, external
                 ? "Using existing shared layers. Their runtimes and registrations are retained."
-                : "Shared layer available (x86 and x64).";
-            return new(true, message, applications);
+                : "Shared layer available (x86 and x64).");
         } catch (Exception error) when (IsLayerInspectionError(error)) {
-            return new(
-                false,
+            return Report(false,
                 "Cannot verify the existing Vulkan layer; see Activity. Its registration was retained.",
-                consumers.Order(StringComparer.OrdinalIgnoreCase).ToArray(),
                 error.Message);
+        }
+
+        VulkanInspection Report(bool applied, string message, string? error = null) =>
+            new(applied, message, consumers.Order(StringComparer.OrdinalIgnoreCase).ToArray(), error);
+    }
+
+    private static bool IsLayerInspectionError(Exception error) => LocalFiles.IsPathError(error)
+        || error is InvalidDataException or JsonException or InvalidOperationException or KeyNotFoundException
+            or System.ComponentModel.Win32Exception or BadImageFormatException;
+
+    internal static string? NormalizeConsumerPath(string path) {
+        try {
+            return Path.IsPathFullyQualified(path) ? LocalFiles.NormalizePath(path) : null;
+        } catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException) {
+            return null;
         }
     }
 
-    private static bool IsLayerInspectionError(Exception error) => error is IOException
-        or InvalidDataException
-        or UnauthorizedAccessException
-        or JsonException
-        or InvalidOperationException
-        or KeyNotFoundException
-        or ArgumentException
-        or NotSupportedException
-        or System.Security.SecurityException
-        or System.ComponentModel.Win32Exception
-        or BadImageFormatException;
-
-    public Task SetVulkanBuildAsync(CentralStorage storage, RuntimeBuild build, CancellationToken cancellationToken) {
-        return storage.ChangeAsync(
+    public Task SetVulkanBuildAsync(CentralStorage storage, RuntimeBuild build, CancellationToken cancellationToken) =>
+        storage.ChangeSyncAsync(
             "Switch global Vulkan build to " + DisplayNames.For(build),
             (updatedState, transaction) => {
                 updatedState.VulkanBuild = build;
-                foreach (GameProfile game in updatedState.Games.Where(game => game.Api == RenderApi.Vulkan)) {
+                foreach (GameProfile game in VulkanGames(updatedState))
                     game.Build = build;
-                }
 
                 Enable(updatedState, transaction);
-                return Task.CompletedTask;
             },
             cancellationToken);
-    }
 
     public void Enable(
         ManagerState state,
@@ -179,7 +173,7 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
         string? previousExecutable,
         IReadOnlyDictionary<string, string>? deployedRuntimeHashes = null,
         CancellationToken cancellationToken = default) {
-        state.VulkanLayerDirectory ??= Path.Combine(state.Paths.Root, "Vulkan");
+        state.VulkanLayerDirectory ??= OwnedLayerDirectory(state);
         string? binaries = null;
         var updated = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         void UpdateOnce(string manifest, string view) {
@@ -196,7 +190,7 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
         var enabledByView = new Dictionary<string, RegisteredLayer?>();
 
         foreach (string view in LayerViews) {
-            RegisteredLayer[] existing = layers.Where(layer => MatchesArchitecture(layer, view)).ToArray();
+            RegisteredLayer[] existing = LayersInView(layers, view);
             if (existing.Length > 0) {
                 RegisteredLayer[] enabled = existing.Where(IsEnabled).ToArray();
                 RegisteredLayer? first = enabled.FirstOrDefault();
@@ -212,12 +206,11 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
                 continue;
             }
 
-            string manifest = Path.Combine(state.VulkanLayerDirectory, "ReShade" + view + ".json");
+            string manifest = LayerManifestPath(state.VulkanLayerDirectory, view);
             var registration = new LayerRegistration("HKLM", view, manifest);
 
             UpdateOnce(manifest, view);
 
-            // Never rewrite an existing registry value, including a disabled registration.
             if (registry.Read(registration) != null)
                 throw new IOException("The Vulkan registration changed during this operation: " + manifest);
 
@@ -244,7 +237,6 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
             if ((File.Exists(manifest) && File.Exists(library)) || registry.Read(owned) != 0)
                 continue;
 
-            // Both contents must have been tracked before a missing file can be safely recreated.
             if (!state.VulkanLayerFiles.ContainsKey(manifest) || !state.VulkanLayerFiles.ContainsKey(library))
                 throw new IOException("Cannot verify ownership of the incomplete Vulkan layer: " + manifest);
 
@@ -277,10 +269,8 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
             string target = Path.Combine(directory, name);
             LocalFiles.CheckParents(target);
             bool exists = File.Exists(target);
-            state.VulkanLayerFiles.TryGetValue(target, out string? hash);
-            if (LocalFiles.Link(target) != null
-                || Directory.Exists(target)
-                || (exists && (hash == null || LocalFiles.Hash(target, cancellationToken) != hash)))
+            string? hash = state.VulkanLayerFiles.GetValueOrDefault(target);
+            if (!AllowsLayerFile(target) || exists && (hash == null || LocalFiles.Hash(target, cancellationToken) != hash))
                 throw new IOException("Shared layer file was changed outside this app; preserving it: " + target);
 
             string source = Path.Combine(binaries, name);
@@ -292,6 +282,8 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
             state.VulkanLayerFiles[target] = sourceHash;
         }
     }
+
+    private static bool AllowsLayerFile(string path) => LocalFiles.Link(path) == null && !Directory.Exists(path);
 
     private static bool SameRegistration(LayerRegistration first, LayerRegistration second) =>
         string.Equals(first.Hive, second.Hive, StringComparison.OrdinalIgnoreCase)
@@ -307,27 +299,24 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
         string.Equals(registration.Hive, "HKLM", StringComparison.OrdinalIgnoreCase)
         && string.Equals(registration.Kind, "Implicit", StringComparison.OrdinalIgnoreCase)
         && registration.View is "32" or "64"
-        && SameAbsolutePath(registration.Manifest,
-            Path.Combine(state.Paths.Root, "Vulkan", "ReShade" + registration.View + ".json"));
+        && SameAbsolutePath(registration.Manifest, LayerManifestPath(OwnedLayerDirectory(state), registration.View));
 
-    public async Task<VulkanRemovalResult> RemoveVulkanSupportAsync(
+    private static string OwnedLayerDirectory(ManagerState state) => Path.Combine(state.Paths.Root, "Vulkan");
+
+    private static string LayerManifestPath(string directory, string view) => Path.Combine(directory, $"ReShade{view}.json");
+
+    public Task<VulkanRemovalResult> RemoveVulkanSupportAsync(
         CentralStorage storage,
-        CancellationToken cancellationToken) {
-        VulkanRemovalResult? result = null;
-        await storage.ChangeAsync("Remove app-owned Vulkan layer registrations", (updatedState, transaction) => {
-            result = RemoveOwnedRegistrations(updatedState, transaction);
-            return Task.CompletedTask;
-        }, cancellationToken);
-        return result!;
-    }
+        CancellationToken cancellationToken) =>
+        storage.ChangeSyncAsync("Remove app-owned Vulkan layer registrations", RemoveOwnedRegistrations, cancellationToken);
 
     public VulkanRemovalResult RemoveOwnedRegistrations(ManagerState state, FileTransaction transaction) {
-        if (state.Games.Any(game => game.Api == RenderApi.Vulkan))
+        if (VulkanGames(state).Any())
             throw new InvalidOperationException("Unregister the app's Vulkan games before removing its shared layer.");
 
         var result = new VulkanRemovalResult();
-        string directory = Path.Combine(state.Paths.Root, "Vulkan");
-        string appsPath = Path.Combine(directory, "ReShadeApps.ini");
+        string directory = OwnedLayerDirectory(state);
+        string appsPath = AppListPath(directory);
         if (state.OwnedVulkanRegistrations.Count > 0) {
             LocalFiles.CheckParents(appsPath);
             if (LocalFiles.Link(appsPath) != null) {
@@ -383,16 +372,17 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
     }
 
     private static string? CheckOwnedLayerFiles(ManagerState state, string directory, string view) {
-        foreach (string extension in new[] { ".json", ".dll" }) {
-            string path = Path.Combine(directory, "ReShade" + view + extension);
+        string manifest = LayerManifestPath(directory, view);
+        foreach (string path in new[] { manifest, Path.ChangeExtension(manifest, ".dll") }) {
             LocalFiles.CheckParents(path);
             if (!state.VulkanLayerFiles.TryGetValue(path, out string? hash)
-                || LocalFiles.Link(path) != null
-                || Directory.Exists(path)
-                || (File.Exists(path) && LocalFiles.Hash(path) != hash))
+                || !AllowsLayerFile(path) || File.Exists(path) && LocalFiles.Hash(path) != hash)
                 return "Layer files were changed or their ownership cannot be verified";
         }
 
         return null;
     }
+
+    private static IEnumerable<GameProfile> VulkanGames(ManagerState state) =>
+        state.Games.Where(game => game.Api == RenderApi.Vulkan);
 }

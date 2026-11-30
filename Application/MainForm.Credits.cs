@@ -32,38 +32,20 @@ public sealed partial class MainForm {
         Margin = new Padding(0, 0, 16, 0)
     };
 
-    private readonly TextBox licenseText = new() {
-        Multiline = true,
-        ReadOnly = true,
-        WordWrap = true,
-        ScrollBars = ScrollBars.Vertical,
-        Dock = DockStyle.Fill,
-        Margin = Padding.Empty,
-        AccessibleName = "License text"
-    };
+    private readonly TextBox licenseText = DialogLayout.ReadOnlyText("License text");
 
     private void BuildCredits() {
         TableLayoutPanel layout = CreatePage("Credits");
-        Control? creditsTab = layout.Parent;
-        var columns = new TableLayoutPanel {
-            Dock = DockStyle.Fill,
-            ColumnCount = 2,
-            RowCount = 1,
-            Margin = Padding.Empty
-        };
+        TableLayoutPanel columns = DialogLayout.FillTable(2, new RowStyle(SizeType.Percent, 100));
+        columns.Margin = Padding.Empty;
         columns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 28));
         columns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 72));
-        columns.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         columns.Controls.Add(creditSources, 0, 0);
         columns.Controls.Add(licenseText, 1, 0);
         layout.Controls.Add(columns, 0, 0);
         layout.SetRowSpan(columns, 3);
 
         creditSources.SelectedIndexChanged += (_, _) => ShowSelectedCredit();
-        tabs.SelectedIndexChanged += (_, _) => {
-            if (tabs.SelectedTab == creditsTab)
-                RefreshCredits();
-        };
     }
 
     private static CreditSource EmbeddedCredit(string key, string name, Func<string> read) {
@@ -103,8 +85,7 @@ public sealed partial class MainForm {
 
             string packageDirectory = ShaderFiles.PackageDirectory(state!.Paths.Shaders, package.Id);
             foreach (string notice in notices) {
-                string relative = notice["shaders/".Length..];
-                string path = LocalFiles.Contained(packageDirectory, relative);
+                string path = LocalFiles.Contained(packageDirectory, notice["shaders/".Length..]);
                 documents.Add(new(packageKey + "/" + notice, package.Name + ": " +
                     notice[noticesPrefix.Length..], () => ReadCreditFile(path)));
             }
@@ -113,21 +94,11 @@ public sealed partial class MainForm {
         creditDocuments = documents;
         if (!creditSources.Items.Cast<CreditSource>().Select(source => (source.Key, source.Name))
             .SequenceEqual(documents.Select(source => (source.Key, source.Name)))) {
-            string? selected = (creditSources.SelectedItem as CreditSource)?.Key;
-            int topIndex = creditSources.TopIndex;
-            string? top = topIndex >= 0 && topIndex < creditSources.Items.Count
-                ? ((CreditSource)creditSources.Items[topIndex]!).Key : null;
-
             refreshingCredits = true;
-            creditSources.BeginUpdate();
             try {
-                creditSources.Items.Clear();
-                creditSources.Items.AddRange(documents.ToArray());
-                creditSources.SelectedIndex = Math.Max(0, documents.FindIndex(source => source.Key == selected));
-                int restoredTop = documents.FindIndex(source => source.Key == top);
-                creditSources.TopIndex = restoredTop >= 0 ? restoredTop : Math.Clamp(topIndex, 0, documents.Count - 1);
+                ListViewport.Replace(creditSources, documents.ToArray(), source => source.Key, StringComparer.Ordinal,
+                    missingSelection: 0);
             } finally {
-                creditSources.EndUpdate();
                 refreshingCredits = false;
             }
         }

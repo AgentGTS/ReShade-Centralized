@@ -35,24 +35,12 @@ internal sealed class GameDialog : Form {
     private readonly ApiCheckIcon detectionIcon = new() {
         Margin = new Padding(0, 1, 8, 0)
     };
-    private readonly TableLayoutPanel detectionPanel = new() {
-        AutoSize = true,
-        AutoSizeMode = AutoSizeMode.GrowAndShrink,
-        ColumnCount = 2,
-        Dock = DockStyle.Fill,
-        Margin = Padding.Empty,
-        Visible = false
-    };
+    private readonly TableLayoutPanel detectionPanel = NoticePanel();
     private readonly TextBox executable = new() {
         AccessibleName = "Game executable"
     };
-    private readonly DarkComboBox api = new() {
-        DropDownStyle = ComboBoxStyle.DropDownList
-    };
-
-    private readonly DarkComboBox build = new() {
-        DropDownStyle = ComboBoxStyle.DropDownList
-    };
+    private readonly DarkComboBox api = Choices<RenderApi>(ApiPlaceholder);
+    private readonly DarkComboBox build = Choices<RuntimeBuild>(BuildPlaceholder);
 
     private readonly TableLayoutPanel layout;
     private readonly TableLayoutPanel frame;
@@ -68,14 +56,7 @@ internal sealed class GameDialog : Form {
         Visible = false,
         Margin = new Padding(0, 0, 24, 0)
     };
-    private readonly TableLayoutPanel warningPanel = new() {
-        AutoSize = true,
-        AutoSizeMode = AutoSizeMode.GrowAndShrink,
-        Dock = DockStyle.Fill,
-        ColumnCount = 2,
-        Margin = Padding.Empty,
-        Visible = false
-    };
+    private readonly TableLayoutPanel warningPanel = NoticePanel();
     private readonly Panel warningViewport = new() {
         Dock = DockStyle.Fill,
         Margin = Padding.Empty
@@ -100,34 +81,19 @@ internal sealed class GameDialog : Form {
         bool editing = game != null && state.Games.Any(profile => profile.Id == game.Id);
         Text = editing ? "Repair / edit game" : game == null ? "Install game" : "Manage Vulkan game";
         ClientSize = new(MinimumClientWidth, MinimumClientHeight);
-        layout = DialogLayout.Table(this);
-        FormBorderStyle = FormBorderStyle.FixedDialog;
-        MaximizeBox = false;
+        layout = DialogLayout.Table(this, attach: false);
         SizeGripStyle = SizeGripStyle.Hide;
         layout.Dock = DockStyle.Top;
         layout.AutoSizeMode = AutoSizeMode.GrowAndShrink;
         layout.Padding = Padding.Empty;
-        Controls.Remove(layout);
-        frame = new TableLayoutPanel {
-            Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 2,
-            Padding = new Padding(24),
-            Margin = Padding.Empty
-        };
-        frame.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        frame.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        frame.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        frame = DialogLayout.FillColumn(new(SizeType.Percent, 100), new(SizeType.AutoSize));
+        frame.Padding = new Padding(24);
         contentViewport = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
         contentViewport.Controls.Add(layout);
         frame.Controls.Add(contentViewport, 0, 0);
         Controls.Add(frame);
         executable.Text = original.Executable;
-        api.Items.Add(ApiPlaceholder);
-        api.Items.AddRange(Enum.GetValues<RenderApi>().Cast<object>().ToArray());
         api.SelectedItem = !string.IsNullOrWhiteSpace(game?.Executable) ? original.Api : ApiPlaceholder;
-        build.Items.Add(BuildPlaceholder);
-        build.Items.AddRange(Enum.GetValues<RuntimeBuild>().Cast<object>().ToArray());
         build.SelectedItem = game == null ? BuildPlaceholder :
             api.SelectedItem is RenderApi.Vulkan ? global : original.Build;
         build.Format += (_, e) => {
@@ -135,15 +101,9 @@ internal sealed class GameDialog : Form {
                 e.Value = $"{DisplayNames.For(runtimeBuild)} (Global)";
         };
 
-        detectionPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 24));
-        detectionPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        detectionPanel.Controls.Add(detectionIcon, 0, 0);
-        detectionPanel.Controls.Add(detectionHint, 1, 0);
-        DialogLayout.Row(layout, "", detectionPanel, fullWidth: false, margin: Padding.Empty);
+        AddNotice(detectionPanel, detectionIcon, detectionHint, Padding.Empty);
         Control browse = DialogLayout.Browse(executable, true, fileSelected: DetectApiAsync);
         DialogLayout.Row(layout, "Executable", browse, margin: new Padding(0, 8, 0, 0));
-        warningPanel.ColumnStyles.Add(new(SizeType.Absolute, 24));
-        warningPanel.ColumnStyles.Add(new(SizeType.Percent, 100));
         var warningIcon = new Panel {
             Size = new Size(16, 16),
             Margin = new Padding(0, 2, 8, 0),
@@ -154,17 +114,12 @@ internal sealed class GameDialog : Form {
             Color color = warningText.ForeColor == DarkTheme.Warning ? DarkTheme.Warning : DarkTheme.Accent;
             StatusIcon.Draw(e.Graphics, warningIcon.ClientRectangle, color, ApiCheckState.Detected);
         };
-        warningPanel.Controls.Add(warningIcon, 0, 0);
         warningViewport.Controls.Add(warningText);
-        warningPanel.Controls.Add(warningViewport, 1, 0);
-        DialogLayout.Row(layout, "", warningPanel, fullWidth: false, margin: new Padding(0, 8, 0, 0));
+        AddNotice(warningPanel, warningIcon, warningViewport, new Padding(0, 8, 0, 0));
         DialogLayout.Row(layout, "Graphics API", api, margin: new Padding(0, 16, 0, 0));
         buildLabel = DialogLayout.Row(layout, "Build", build, margin: new Padding(0, 16, 0, 0))!;
-        installButton = DialogLayout.Buttons(layout, this, editing ? "Repair" : game == null ? "Install" : "Manage");
-        buttons = installButton.Parent!;
-        layout.Controls.Remove(buttons);
-        layout.RowStyles.RemoveAt(layout.RowStyles.Count - 1);
-        layout.RowCount--;
+        buttons = DialogLayout.Buttons(this, editing ? "Repair" : game == null ? "Install" : "Manage");
+        installButton = (Button)AcceptButton!;
         frame.Controls.Add(buttons, 0, 1);
         buttons.Margin = new Padding(0, 24, 0, 0);
         foreach (Control button in buttons.Controls) {
@@ -177,6 +132,9 @@ internal sealed class GameDialog : Form {
             if (replaceConfirmation.Margin != margin)
                 replaceConfirmation.Margin = margin;
         };
+        DarkTheme.Apply(this);
+        Shown += (_, _) => UpdateDialogSize();
+        ResizeEnd += (_, _) => UpdateDialogSize();
         detectionHint.LinkClicked += async (_, _) => await DetectApiAsync();
         detectionHint.MouseEnter += (_, _) => HighlightCheckLink(true);
         detectionHint.MouseLeave += (_, _) => HighlightCheckLink(false);
@@ -193,6 +151,28 @@ internal sealed class GameDialog : Form {
         };
         SetDetectionHint("Check graphics API", ApiCheckState.Ready, resizeDialog: false);
         UpdateBuild();
+    }
+
+    private static DarkComboBox Choices<T>(string placeholder) where T : struct, Enum {
+        var choices = new DarkComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+        choices.Items.Add(placeholder);
+        choices.Items.AddRange(Enum.GetValues<T>().Cast<object>().ToArray());
+        return choices;
+    }
+
+    private static TableLayoutPanel NoticePanel() => new() {
+        AutoSize = true,
+        AutoSizeMode = AutoSizeMode.GrowAndShrink,
+        ColumnCount = 2,
+        Visible = false
+    };
+
+    private void AddNotice(TableLayoutPanel panel, Control icon, Control message, Padding margin) {
+        panel.ColumnStyles.Add(new(SizeType.Absolute, 24));
+        panel.ColumnStyles.Add(new(SizeType.Percent, 100));
+        panel.Controls.Add(icon, 0, 0);
+        panel.Controls.Add(message, 1, 0);
+        DialogLayout.Row(layout, "", panel, fullWidth: false, margin: margin);
     }
 
     public GameProfile Result() {
@@ -242,12 +222,11 @@ internal sealed class GameDialog : Form {
             if (cancellation.IsCancellationRequested)
                 return;
 
-            if (detected.HasValue)
-                SetDetectionHint($"Recommended API: {DisplayNames.For(detected.Value)}.", ApiCheckState.Detected);
+            if (detected is { } api)
+                SetDetectionHint($"Recommended API: {DisplayNames.For(api)}.", ApiCheckState.Detected);
             else
                 SetDetectionHint("No API recommendation from this executable. Select it below.", ApiCheckState.Warning);
         } catch (OperationCanceledException) when (cancellation.IsCancellationRequested) {
-            // A changed path or closed dialog makes this result obsolete.
         } finally {
             if (ReferenceEquals(detectionCancellation, cancellation))
                 detectionCancellation = null;
@@ -355,9 +334,9 @@ internal sealed class GameDialog : Form {
             int screenMargin = LogicalToDeviceUnits(16);
             int maxWidth = Math.Max(1, workingArea.Width - chrome.Width - (screenMargin * 2));
             int maxHeight = Math.Max(1, workingArea.Height - chrome.Height - (screenMargin * 2));
-            MinimumSize = SizeFromClientSize(new Size(
-                Math.Min(LogicalToDeviceUnits(MinimumClientWidth), maxWidth),
-                Math.Min(LogicalToDeviceUnits(MinimumClientHeight), maxHeight)));
+            int minimumWidth = Math.Min(LogicalToDeviceUnits(MinimumClientWidth), maxWidth);
+            int minimumHeight = Math.Min(LogicalToDeviceUnits(MinimumClientHeight), maxHeight);
+            MinimumSize = SizeFromClientSize(new Size(minimumWidth, minimumHeight));
             int labelWidth = layout.Controls.OfType<Label>()
                 .Select(label => label.GetPreferredSize(Size.Empty).Width + label.Margin.Right)
                 .DefaultIfEmpty(0).Max();
@@ -368,16 +347,13 @@ internal sealed class GameDialog : Form {
             int preferredWidth = frame.Padding.Horizontal + (int)layout.ColumnStyles[0].Width +
                 choiceWidth + LogicalToDeviceUnits(48);
             preferredWidth = Math.Max(preferredWidth, buttons.PreferredSize.Width + frame.Padding.Horizontal);
-            int width = Math.Min(Math.Max(LogicalToDeviceUnits(MinimumClientWidth), preferredWidth), maxWidth);
+            int width = Math.Clamp(preferredWidth, minimumWidth, maxWidth);
             int preferredHeight;
-            contentViewport.AutoScroll = false;
-            contentViewport.AutoScrollPosition = Point.Empty;
             do {
                 ClientSize = new Size(width, ClientSize.Height);
                 frame.PerformLayout();
                 SizeContent();
-                preferredHeight = layout.PreferredSize.Height + buttons.PreferredSize.Height +
-                    buttons.Margin.Vertical + frame.Padding.Vertical;
+                preferredHeight = PreferredClientHeight();
                 if (preferredHeight <= maxHeight || width == maxWidth)
                     break;
 
@@ -388,11 +364,9 @@ internal sealed class GameDialog : Form {
             if (preferredHeight > maxHeight && warningPanel.Visible) {
                 int availableHeight = Math.Max(1, warningViewport.Height - (preferredHeight - maxHeight));
                 SizeContent(availableHeight);
-                preferredHeight = layout.PreferredSize.Height + buttons.PreferredSize.Height +
-                    buttons.Margin.Vertical + frame.Padding.Vertical;
+                preferredHeight = PreferredClientHeight();
             }
 
-            int minimumHeight = Math.Min(LogicalToDeviceUnits(MinimumClientHeight), maxHeight);
             ClientSize = new Size(width, Math.Clamp(preferredHeight, minimumHeight, maxHeight));
             frame.PerformLayout();
             contentViewport.PerformLayout();
@@ -406,12 +380,12 @@ internal sealed class GameDialog : Form {
         }
     }
 
-    private void SizeContent(int? warningHeightLimit = null) {
-        api.ItemHeight = Math.Max(LogicalToDeviceUnits(26), api.Font.Height + LogicalToDeviceUnits(8));
-        build.ItemHeight = Math.Max(LogicalToDeviceUnits(26), build.Font.Height + LogicalToDeviceUnits(8));
+    private int PreferredClientHeight() =>
+        layout.PreferredSize.Height + buttons.PreferredSize.Height + buttons.Margin.Vertical + frame.Padding.Vertical;
 
-        // Native owner-drawn combo heights can change without invalidating cached table measurements.
+    private void SizeContent(int? warningHeightLimit = null) {
         foreach (ComboBox selector in new ComboBox[] { api, build }) {
+            selector.ItemHeight = Math.Max(LogicalToDeviceUnits(26), selector.Font.Height + LogicalToDeviceUnits(8));
             RowStyle row = layout.RowStyles[layout.GetRow(selector)];
             row.SizeType = SizeType.Absolute;
             row.Height = selector.Height + selector.Margin.Vertical;
@@ -442,11 +416,6 @@ internal sealed class GameDialog : Form {
         layout.PerformLayout();
     }
 
-    protected override void OnShown(EventArgs e) {
-        base.OnShown(e);
-        UpdateDialogSize();
-    }
-
     protected override void OnDpiChanged(DpiChangedEventArgs e) {
         base.OnDpiChanged(e);
         UpdateDialogSize();
@@ -460,11 +429,6 @@ internal sealed class GameDialog : Form {
             replaceConfirmation.Font = confirmationFont;
             previousFont?.Dispose();
         }
-        UpdateDialogSize();
-    }
-
-    protected override void OnResizeEnd(EventArgs e) {
-        base.OnResizeEnd(e);
         UpdateDialogSize();
     }
 }

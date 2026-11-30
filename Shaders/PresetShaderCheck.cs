@@ -1,3 +1,5 @@
+using System.IO.Enumeration;
+
 namespace ReShadeCentralized;
 
 public static class PresetShaderCheck {
@@ -5,30 +7,10 @@ public static class PresetShaderCheck {
         var effects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (InstalledPackage package in state.Packages) {
             cancellationToken.ThrowIfCancellationRequested();
-            AddInstalledEffects(package, state.Paths, effects, cancellationToken, observed: null);
+            ShaderFiles.InspectPackage(package, state.Paths, cancellationToken, effects, checkComplete: false);
         }
 
         return effects;
-    }
-
-    internal static void AddInstalledEffects(
-        InstalledPackage package,
-        CentralPaths paths,
-        HashSet<string> effects,
-        CancellationToken cancellationToken,
-        IReadOnlyDictionary<string, bool>? observed) {
-        string directory = ShaderFiles.PackageDirectory(paths.Shaders, package.Id);
-        foreach (string key in package.Files.Keys) {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!key.StartsWith("shaders/", StringComparison.OrdinalIgnoreCase) || !IsEffect(key))
-                continue;
-
-            // An existing linked effect can load even though the managed package is incomplete.
-            if (observed?.TryGetValue(key, out bool exists) != true)
-                exists = File.Exists(LocalFiles.Contained(directory, key["shaders/".Length..]));
-            if (exists)
-                effects.Add(Path.GetFileName(key));
-        }
     }
 
     public static IReadOnlyDictionary<string, string> PackageSources(
@@ -40,22 +22,13 @@ public static class PresetShaderCheck {
 
         foreach (InstalledPackage package in state.Packages) {
             cancellationToken.ThrowIfCancellationRequested();
-            foreach (string key in package.Files.Keys) {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (key.StartsWith("shaders/", StringComparison.OrdinalIgnoreCase))
-                    Add(EffectName(key), package.Id, package.Name, package.Repository, recorded: true);
-            }
+            AddPackage(package.Id, package.Name, package.Repository, package.Files.Keys, recorded: true);
         }
 
         foreach (ShaderPackage package in catalog) {
             cancellationToken.ThrowIfCancellationRequested();
             var denied = package.DeniedEffects.Select(EffectName).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (string path in package.EffectFiles) {
-                cancellationToken.ThrowIfCancellationRequested();
-                string effect = EffectName(path);
-                if (!denied.Contains(effect))
-                    Add(effect, package.Id, package.Name, package.Repository, recorded: false);
-            }
+            AddPackage(package.Id, package.Name, package.Repository, package.EffectFiles, recorded: false, denied);
         }
 
         var descriptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -83,22 +56,26 @@ public static class PresetShaderCheck {
 
         return descriptions;
 
-        void Add(string effect, string id, string name, string repository, bool recorded) {
-            if (!IsEffect(effect))
-                return;
-
+        void AddPackage(string id, string name, string repository, IEnumerable<string> paths, bool recorded,
+            IReadOnlySet<string>? denied = null) {
             string packageName = !string.IsNullOrWhiteSpace(name) ? name :
                 !string.IsNullOrWhiteSpace(repository) ? repository :
                 !string.IsNullOrWhiteSpace(id) ? id : "Unknown package";
             string identity = !string.IsNullOrWhiteSpace(id) ? id :
                 !string.IsNullOrWhiteSpace(repository) ? repository : packageName;
-            if (!sources.TryGetValue(effect, out Dictionary<string, (string Name, bool Recorded)>? packages)) {
-                packages = new(StringComparer.OrdinalIgnoreCase);
-                sources.Add(effect, packages);
-            }
+            foreach (string path in paths) {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (recorded && !ShaderFiles.IsShaderRecord(path))
+                    continue;
 
-            // Installed records are added first, so catalog entries cannot replace them.
-            packages.TryAdd(identity, (packageName, recorded));
+                string effect = EffectName(path);
+                if (!IsEffect(effect) || denied?.Contains(effect) == true)
+                    continue;
+                if (!sources.TryGetValue(effect, out var packages))
+                    sources[effect] = packages = new(StringComparer.OrdinalIgnoreCase);
+
+                packages.TryAdd(identity, (packageName, recorded));
+            }
         }
     }
 
@@ -150,8 +127,6 @@ public static class PresetShaderCheck {
         if (gameDirectory == null)
             return missing;
 
-        string gameDirectoryPrefix = Path.EndsInDirectorySeparator(gameDirectory)
-            ? gameDirectory : gameDirectory + Path.DirectorySeparatorChar;
         string? configuredBase = IniDocument.Split(config.Get("INSTALL", "BasePath")).FirstOrDefault();
         string baseDirectory = string.IsNullOrWhiteSpace(configuredBase)
             ? game.Directory
@@ -173,8 +148,7 @@ public static class PresetShaderCheck {
 
             bool recursive = Path.GetFileName(path) == "**";
             string directory = recursive ? Path.GetDirectoryName(path)! : path;
-            if ((!LocalFiles.Same(directory, gameDirectory)
-                    && !directory.StartsWith(gameDirectoryPrefix, StringComparison.OrdinalIgnoreCase))
+            if ((!LocalFiles.Same(directory, gameDirectory) && !LocalFiles.IsBelow(directory, gameDirectory))
                 || !searched.Add(path)
                 || !Directory.Exists(directory))
                 continue;
@@ -197,44 +171,34 @@ public static class PresetShaderCheck {
         string directory,
         bool recursive,
         CancellationToken cancellationToken) {
-        var files = new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = true };
-        var directories = new EnumerationOptions {
-            AttributesToSkip = FileAttributes.ReparsePoint,
-            IgnoreInaccessible = true
+        cancellationToken.ThrowIfCancellationRequested();
+        var options = new EnumerationOptions {
+            AttributesToSkip = 0,
+            IgnoreInaccessible = true,
+            RecurseSubdirectories = recursive
         };
-        var pending = new Stack<string>();
-        pending.Push(directory);
+        return new FileSystemEnumerable<string>(directory,
+            (ref FileSystemEntry entry) => entry.FileName.ToString(), options) {
+            ShouldRecursePredicate = (ref FileSystemEntry entry) =>
+                (entry.Attributes & FileAttributes.ReparsePoint) == 0,
+            ShouldIncludePredicate = IsAvailable
+        };
 
-        while (pending.TryPop(out string? current)) {
+        bool IsAvailable(ref FileSystemEntry entry) {
             cancellationToken.ThrowIfCancellationRequested();
-            foreach (string file in Directory.EnumerateFiles(current, "*", files)) {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (!IsEffect(file))
-                    continue;
+            if (entry.IsDirectory || !IsEffect(entry.FileName))
+                return false;
 
-                bool available;
-                try {
-                    available = new GameFileInspection(file).HasFileTarget;
-                } catch (Exception error) when (error is IOException or UnauthorizedAccessException or
-                    System.Security.SecurityException) {
-                    continue;
-                }
-
-                if (available) {
-                    yield return Path.GetFileName(file);
-                }
-            }
-
-            if (recursive) {
-                foreach (string child in Directory.EnumerateDirectories(current, "*", directories)) {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    pending.Push(child);
-                }
+            try {
+                return new GameFileInspection(entry.ToFullPath()).HasFileTarget;
+            } catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                System.Security.SecurityException) {
+                return false;
             }
         }
     }
 
-    private static bool IsEffect(string path) =>
+    internal static bool IsEffect(ReadOnlySpan<char> path) =>
         path.EndsWith(".fx", StringComparison.OrdinalIgnoreCase)
         || path.EndsWith(".addonfx", StringComparison.OrdinalIgnoreCase);
 
@@ -266,11 +230,7 @@ public static class PresetShaderCheck {
             }
 
             return string.Join("\n\n", warnings);
-        } catch (Exception error) when (error is IOException
-            or UnauthorizedAccessException
-            or ArgumentException
-            or NotSupportedException
-            or System.Security.SecurityException) {
+        } catch (Exception error) when (LocalFiles.IsPathError(error)) {
             return "Unable to check the selected preset: " + error.Message;
         }
     }

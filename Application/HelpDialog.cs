@@ -18,27 +18,12 @@ internal sealed class HelpDialog : Form {
         Font = DarkTheme.BodyFont;
         AutoScaleMode = AutoScaleMode.Dpi;
 
-        var instructions = new TextBox {
-            Multiline = true,
-            ReadOnly = true,
-            ScrollBars = ScrollBars.Vertical,
-            WordWrap = true,
-            Dock = DockStyle.Fill,
-            Margin = Padding.Empty,
-            AccessibleName = "Quick guide",
-            Text = helpText.Value
-        };
+        TextBox instructions = DialogLayout.ReadOnlyText("Quick guide");
+        instructions.Text = helpText.Value;
         instructions.Select(0, 0);
 
-        var layout = new TableLayoutPanel {
-            Dock = DockStyle.Fill,
-            ColumnCount = 1,
-            RowCount = 2,
-            Padding = new Padding(20)
-        };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        TableLayoutPanel layout = DialogLayout.FillColumn(new(SizeType.Percent, 100), new(SizeType.AutoSize));
+        layout.Padding = new Padding(20);
         layout.Controls.Add(instructions, 0, 0);
 
         var closeButton = new FlatButton("Close") {

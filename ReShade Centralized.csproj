@@ -13,7 +13,6 @@
     <RootNamespace>ReShade_Centralized</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>reshade_layers.ico</ApplicationIcon>
-    <Version>0.0.2</Version>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <PublishTrimmed>false</PublishTrimmed>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>

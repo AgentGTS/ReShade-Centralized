@@ -15,11 +15,7 @@ internal class FlatButton : Button {
         Margin = new Padding(0, 0, 8, 8);
         FlatStyle = FlatStyle.Flat;
         UseVisualStyleBackColor = false;
-        SetStyle(
-            ControlStyles.UserPaint
-            | ControlStyles.AllPaintingInWmPaint
-            | ControlStyles.OptimizedDoubleBuffer,
-            true);
+        SetStyle(DarkTheme.OwnerPaint, true);
         ApplyTheme(primary);
 
         MouseEnter += (_, _) => SetInteraction(hovered: true, pressed);
@@ -61,25 +57,18 @@ internal class FlatButton : Button {
         using var fill = new SolidBrush(background);
         e.Graphics.FillRectangle(fill, ClientRectangle);
 
-        if (FlatAppearance.BorderSize > 0 || showFocus) {
-            using var border = new Pen(showFocus ? DarkTheme.Accent : DarkTheme.Border);
-            e.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
-        }
+        if (FlatAppearance.BorderSize > 0 || showFocus)
+            DarkTheme.DrawBorder(e.Graphics, ClientRectangle, showFocus ? DarkTheme.Accent : DarkTheme.Border);
 
-        TextFormatFlags flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter
-            | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis;
+        TextFormatFlags flags = DarkTheme.CenteredText | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis;
         if (!ShowKeyboardCues)
             flags |= TextFormatFlags.HidePrefix;
 
         TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, foreground, flags);
 
-        if (showFocus) {
-            ControlPaint.DrawFocusRectangle(
-                e.Graphics,
-                Rectangle.Inflate(ClientRectangle, -4, -4),
-                foreground,
-                background);
-        }
+        if (showFocus)
+            ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle, -4, -4),
+                foreground, background);
     }
 
     private void SetInteraction(bool hovered, bool pressed) {
@@ -107,11 +96,7 @@ internal sealed class RefreshButton : FlatButton {
         float scale = DeviceDpi / 96f;
         e.Graphics.TranslateTransform(Width / 2f, Height / 2f);
         e.Graphics.ScaleTransform(scale, scale);
-        using var pen = new Pen(Enabled ? ForeColor : DarkTheme.Muted, 1.7f) {
-            StartCap = LineCap.Round,
-            EndCap = LineCap.Round,
-            LineJoin = LineJoin.Round
-        };
+        using Pen pen = DarkTheme.RoundedPen(Enabled ? ForeColor : DarkTheme.Muted, 1.7f);
         e.Graphics.DrawArc(pen, -7, -7, 14, 14, 35, 290);
         e.Graphics.DrawLines(pen, arrow);
         e.Graphics.Restore(state);

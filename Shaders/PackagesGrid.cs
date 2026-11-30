@@ -12,38 +12,13 @@ internal sealed class PackagesGrid : AppGrid {
 
     public event Action<ShaderPackage, bool>? PackageChecked;
 
-    public PackagesGrid() {
-        DoubleBuffered = true;
-        Dock = DockStyle.Fill;
-        AutoGenerateColumns = false;
-        AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.AllCells;
-        AllowUserToAddRows = false;
-        AllowUserToDeleteRows = false;
-        RowHeadersVisible = false;
-        SelectionMode = DataGridViewSelectionMode.FullRowSelect;
-        MultiSelect = false;
-        AccessibleName = "Shader packages";
-        Columns.Add(new DataGridViewCheckBoxColumn {
-            Name = "Selected",
-            HeaderText = "Selected",
-            SortMode = DataGridViewColumnSortMode.NotSortable
-        });
-
-        Columns.Add(new DataGridViewTextBoxColumn {
-            Name = "Package",
-            HeaderText = "Package",
-            ReadOnly = true,
-            SortMode = DataGridViewColumnSortMode.NotSortable
-        });
-
-        Columns.Add(new DataGridViewTextBoxColumn {
-            Name = "Status",
-            HeaderText = "Status",
-            ReadOnly = true,
-            AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
-            Resizable = DataGridViewTriState.False,
-            SortMode = DataGridViewColumnSortMode.NotSortable
-        });
+    public PackagesGrid() : base("Shader packages") {
+        AddGridColumn(new DataGridViewCheckBoxColumn { SortMode = DataGridViewColumnSortMode.NotSortable }, "Selected");
+        AddGridColumn(ReadOnlyTextColumn(), "Package");
+        DataGridViewTextBoxColumn status = ReadOnlyTextColumn();
+        status.AutoSizeMode = DataGridViewAutoSizeColumnMode.None;
+        status.Resizable = DataGridViewTriState.False;
+        AddGridColumn(status, "Status");
 
         CurrentCellDirtyStateChanged += (_, _) => {
             if (IsCurrentCellDirty)
@@ -55,32 +30,21 @@ internal sealed class PackagesGrid : AppGrid {
                 && Rows[e.RowIndex].Tag is ShaderPackage package)
                 PackageChecked?.Invoke(package, Rows[e.RowIndex].Cells["Selected"].Value is true);
         };
+
+        HandleCreated += UpdateStatusColumnWidth;
+        FontChanged += UpdateStatusColumnWidth;
+        DefaultCellStyleChanged += UpdateStatusColumnWidth;
+        DpiChangedAfterParent += UpdateStatusColumnWidth;
     }
 
-    protected override void OnHandleCreated(EventArgs e) {
-        base.OnHandleCreated(e);
-        UpdateStatusColumnWidth();
-    }
+    private static DataGridViewTextBoxColumn ReadOnlyTextColumn() => new() {
+        ReadOnly = true,
+        SortMode = DataGridViewColumnSortMode.NotSortable
+    };
 
-    protected override void OnFontChanged(EventArgs e) {
-        base.OnFontChanged(e);
-        UpdateStatusColumnWidth();
-    }
-
-    protected override void OnDefaultCellStyleChanged(EventArgs e) {
-        base.OnDefaultCellStyleChanged(e);
-        UpdateStatusColumnWidth();
-    }
-
-    protected override void OnDpiChangedAfterParent(EventArgs e) {
-        base.OnDpiChangedAfterParent(e);
-        UpdateStatusColumnWidth();
-    }
-
-    private void UpdateStatusColumnWidth() {
+    private void UpdateStatusColumnWidth(object? sender, EventArgs e) {
         if (Columns["Status"] is not DataGridViewColumn status)
             return;
-
         Font statusFont = DefaultCellStyle.Font ?? Font;
         int textWidth = statusLabels.Max(text => TextRenderer.MeasureText(text, statusFont).Width);
         status.Width = textWidth + DefaultCellStyle.Padding.Horizontal + LogicalToDeviceUnits(8);
@@ -93,11 +57,7 @@ internal sealed class PackagesGrid : AppGrid {
 
         e.Paint(e.ClipBounds, e.PaintParts & ~DataGridViewPaintParts.ContentForeground);
         bool locked = Rows[e.RowIndex].Cells[e.ColumnIndex].ReadOnly || !Enabled;
-        bool selected = e.Value is true;
-        int size = LogicalToDeviceUnits(16);
-        var bounds = new Rectangle(e.CellBounds.Left + ((e.CellBounds.Width - size) / 2),
-            e.CellBounds.Top + ((e.CellBounds.Height - size) / 2), size, size);
-        DarkTheme.DrawCheckBox(e.Graphics, bounds, selected, locked, LogicalToDeviceUnits(2));
+        DarkTheme.DrawCheckBox(e.Graphics, CenterCell(e.CellBounds), e.Value is true, locked, LogicalToDeviceUnits(2));
         e.Handled = true;
     }
 
@@ -130,14 +90,7 @@ internal sealed class PackagesGrid : AppGrid {
             }
 
             GridViewport viewport = GridViewport.Capture(this, PackageId);
-            var rows = new DataGridViewRow[shown.Length];
-            for (int index = 0; index < shown.Length; index++) {
-                var row = (DataGridViewRow)RowTemplate.Clone();
-                row.CreateCells(this);
-                SetRow(row, shown[index]);
-                rows[index] = row;
-            }
-
+            DataGridViewRow[] rows = shown.Select(CreateRow).ToArray();
             DataGridViewAutoSizeColumnsMode sizing = AutoSizeColumnsMode;
             SuspendLayout();
             try {
@@ -153,6 +106,13 @@ internal sealed class PackagesGrid : AppGrid {
                 viewport.Restore(this, PackageId, preserveIndex: sameSearch);
         } finally {
             refreshing = false;
+        }
+
+        DataGridViewRow CreateRow(ShaderPackage package) {
+            var row = (DataGridViewRow)RowTemplate.Clone();
+            row.CreateCells(this);
+            SetRow(row, package);
+            return row;
         }
 
         void SetRow(DataGridViewRow row, ShaderPackage package) {
@@ -176,9 +136,6 @@ internal sealed class PackagesGrid : AppGrid {
     }
 
     private static string? PackageId(DataGridViewRow row) => (row.Tag as ShaderPackage)?.Id;
-
-    public void SetChecks(HashSet<string> selected, IReadOnlyList<ShaderPackage> packages) =>
-        SetChecksWithRequired(selected, ShaderDependencies.RequiredSelections(packages, selected));
 
     public void SetChecksWithRequired(IReadOnlySet<string> selected, IReadOnlySet<string> needed) {
         int checkColumn = Columns["Selected"]!.Index;

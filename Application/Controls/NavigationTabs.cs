@@ -4,12 +4,7 @@ internal sealed class NavigationTabs : TabControl {
     private int hoveredIndex = -1;
 
     public NavigationTabs() {
-        SetStyle(
-            ControlStyles.UserPaint
-            | ControlStyles.AllPaintingInWmPaint
-            | ControlStyles.OptimizedDoubleBuffer
-            | ControlStyles.ResizeRedraw,
-            true);
+        SetStyle(DarkTheme.OwnerPaint | ControlStyles.ResizeRedraw, true);
         SizeMode = TabSizeMode.Fixed;
         ItemSize = new Size(160, 44);
         Padding = new Point(12, 6);
@@ -45,28 +40,17 @@ internal sealed class NavigationTabs : TabControl {
             e.Graphics.FillRectangle(fill, bounds);
             Color foreground = !enabled ? SystemColors.GrayText : selected ? DarkTheme.Text : DarkTheme.Muted;
 
-            TextRenderer.DrawText(
-                e.Graphics,
-                TabPages[index].Text,
-                Font,
-                bounds,
-                foreground,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            if (selected) {
-                fill.Color = DarkTheme.Accent;
-                int thickness = LogicalToDeviceUnits(3);
-                e.Graphics.FillRectangle(
-                    fill,
-                    bounds.Left + 12,
-                    bounds.Bottom - thickness,
-                    bounds.Width - 24,
-                    thickness);
+            TextRenderer.DrawText(e.Graphics, TabPages[index].Text, Font, bounds, foreground,
+                DarkTheme.CenteredText | TextFormatFlags.NoPrefix);
+            if (!selected)
+                continue;
 
-                if (Focused && ShowFocusCues) {
-                    Rectangle focus = Rectangle.Inflate(bounds, -6, -6);
-                    ControlPaint.DrawFocusRectangle(e.Graphics, focus, foreground, background);
-                }
-            }
+            fill.Color = DarkTheme.Accent;
+            int thickness = LogicalToDeviceUnits(3);
+            e.Graphics.FillRectangle(fill, bounds.Left + 12, bounds.Bottom - thickness, bounds.Width - 24, thickness);
+
+            if (Focused && ShowFocusCues)
+                ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(bounds, -6, -6), foreground, background);
         }
     }
 
@@ -78,7 +62,7 @@ internal sealed class NavigationTabs : TabControl {
 
         int hovered = -1;
         for (var index = 0; index < tabCount; index++) {
-            if (index != hoveredIndex && GetTabRect(index).Contains(e.Location)) {
+            if (GetTabRect(index).Contains(e.Location)) {
                 hovered = index;
                 break;
             }

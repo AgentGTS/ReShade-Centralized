@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+using System.Text.Json;
 using static ReShadeCentralized.GameFiles;
 
 namespace ReShadeCentralized;
@@ -27,6 +27,7 @@ public sealed record InstallationPlan(
     public string? ConfigurationSource { get; init; }
     public string? ConfigurationSourceHash { get; init; }
     public string? PresetSourceHash { get; init; }
+    internal IReadOnlyList<OwnedLink> ObsoleteLinks { get; init; } = [];
 
     public bool RequiresConfirmation => Links.Any(link => link.ReplacesFile);
 
@@ -75,12 +76,12 @@ public static class InstallationPlanner {
             throw new NotSupportedException("Select a supported graphics API and runtime build.");
 
         GameProfile? previous = state.Games.SingleOrDefault(item => item.Id == game.Id);
-        GameDeployment.ValidateRecordedLinks(state, previous ?? game);
+        ValidateRecordedLinks(state, previous ?? game);
 
         string executable = PortableExecutable.GetValidatedGamePath(game.Executable, out CpuArchitecture architecture) ??
             throw new IOException("Choose an existing local x86/x64 game executable outside Windows folders.");
         string directory = Path.GetDirectoryName(executable)!;
-        string config = Path.Combine(directory, "ReShade.ini");
+        string config = ConfigurationService.ConfigPath(directory);
         LocalFiles.CheckParents(config);
         if (state.Games.Any(other => other.Id != game.Id
             && LocalFiles.Same(directory, Path.GetDirectoryName(other.Executable)!))) {
@@ -89,43 +90,38 @@ public static class InstallationPlanner {
         }
 
         string profile = ProfilePaths.DirectoryFor(state, game, executable);
-        LocalFiles.Contained(state.Paths.Profiles, Path.GetRelativePath(state.Paths.Profiles, profile));
-        if (previous == null && (Directory.Exists(profile) || LocalFiles.Exists(profile)))
+        LocalFiles.ContainedPath(state.Paths.Profiles, profile);
+        if (previous == null && LocalFiles.Occupied(profile))
             throw new IOException("Profile destination already exists: " + profile);
 
-        string centralConfig = Path.Combine(profile, "ReShade.ini");
+        string centralConfig = ConfigurationService.ConfigPath(profile);
         var inspectedFiles = new Dictionary<string, GameFileInspection>(StringComparer.OrdinalIgnoreCase);
         ExistingInstallationNotice? notice = InstallationInspection.InspectDirectory(
             directory, game.Api, game.Links, includePaths: true, InspectionPaths(directory).Select(InspectFile));
         string? conflict = notice?.BlocksInstallation == true ? notice.Message : null;
         var links = new List<InstallationLink>();
-        var observations = new List<string> {
-            executable, game.Api.ToString(), game.Build.ToString(), architecture.ToString(), profile
-        };
-        if (Proxy(game.Api) is string proxy) {
-            AddLink(Path.Combine(directory, proxy),
-                Path.Combine(state.Paths.Binaries(game.Build), RuntimeFileName(architecture)));
-        }
-        AddLink(config, centralConfig);
+        foreach (OwnedLink destination in ExpectedLinks(state.Paths, game, directory, profile, architecture).Reverse())
+            ReviewDestination(destination);
 
-        var removedLinks = new List<string>();
+        var obsoleteLinks = new List<OwnedLink>();
+        var reviewedRemovals = new List<OwnedLink>();
         var checkedDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { directory };
         foreach (OwnedLink old in game.Links) {
             if (checkedDirectories.Add(Path.GetDirectoryName(Path.GetFullPath(old.Path))!))
                 LocalFiles.CheckParents(old.Path);
             GameFileInspection file = InspectFile(old.Path);
             bool remains = links.Any(link => LocalFiles.Same(link.Path, old.Path));
-            bool exists = file.Exists || file.IsDirectory;
             bool owned = file.PointsTo(old.Target);
-            if (exists && !owned && (!remains || !file.CanReplaceLink)) {
+            if (file.Occupied && !owned && (!remains || !file.CanReplaceLink)) {
                 conflict = "Managed files were changed outside this app. " +
                     "Resolve this path before installing: " + old.Path;
                 continue;
             }
 
-            if (!remains && owned) {
-                removedLinks.Add(old.Path);
-                observations.Add($"Remove {old.Path} -> {old.Target}");
+            if (!remains) {
+                obsoleteLinks.Add(old);
+                if (owned)
+                    reviewedRemovals.Add(old);
             }
         }
 
@@ -136,47 +132,38 @@ public static class InstallationPlanner {
             ? config : null;
         if (source != null) {
             byte[] contents = ConfigurationService.ReadConfigurationBytes(source);
-            sourceHash = Convert.ToHexString(SHA256.HashData(contents));
-            observations.Add("Configuration contents: " + sourceHash);
-            preset = ConfigurationService.SelectedPreset(
-                new IniDocument(ConfigurationService.ReadConfigurationText(contents)),
-                directory);
-            if (preset != null) {
-                // Opening the file here makes unreadable selections fail before replacing any game files.
-                presetHash = LocalFiles.Hash(preset);
-                observations.Add(preset + " preset:" + presetHash);
-            }
+            sourceHash = LocalFiles.HashBytes(contents);
+            preset = ConfigurationService.SelectedPreset(ConfigurationService.ParseConfiguration(contents), directory);
+            presetHash = preset != null ? LocalFiles.Hash(preset) : null;
         }
 
         for (int i = 0; i < links.Count; i++) {
             InstallationLink link = links[i];
-            if (link.Previous is { LinkTarget: null } file) {
-                string hash = link.Path == source ? sourceHash! : LocalFiles.Hash(link.Path);
-                link = link with { Previous = file with { Hash = hash } };
-                links[i] = link;
-            }
+            if (link.Previous is not { LinkTarget: null } file)
+                continue;
 
-            observations.Add(link.Previous switch {
-                { Hash: { } hash } => "Prior file: " + hash,
-                { LinkTarget: { } linkTarget } => "Prior link: " + linkTarget,
-                _ => link.ExpectedOwnedTarget == null ? "Missing" : "Managed link: " + link.ExpectedOwnedTarget
-            });
+            string hash = link.Path == source ? sourceHash! : LocalFiles.Hash(link.Path);
+            links[i] = link with { Previous = file with { Hash = hash } };
         }
 
         string[] localPaths = ConfigurationService.LocalSearchPaths(game, false)
             .Concat(ConfigurationService.LocalSearchPaths(game, true)).ToArray();
-        observations.AddRange(localPaths);
-        string fingerprint = LocalFiles.HashText(string.Join("\n", observations));
-        return new(directory, profile, links, removedLinks, localPaths, preset, fingerprint, conflict) {
+        string fingerprint = LocalFiles.HashText(JsonSerializer.Serialize(new {
+            executable, game.Api, game.Build, architecture, profile, links,
+            reviewedRemovals, sourceHash, preset, presetHash, localPaths
+        }));
+        return new(directory, profile, links, reviewedRemovals.Select(link => link.Path).ToArray(),
+            localPaths, preset, fingerprint, conflict) {
             Executable = executable,
             Architecture = architecture,
             ConfigurationSource = source,
             ConfigurationSourceHash = sourceHash,
-            PresetSourceHash = presetHash
+            PresetSourceHash = presetHash,
+            ObsoleteLinks = obsoleteLinks
         };
 
-        void AddLink(string path, string target) {
-            observations.Add(path + " -> " + target);
+        void ReviewDestination(OwnedLink destination) {
+            string path = destination.Path;
             if (IsClaimedByAnotherProfile(state, game, path)) {
                 conflict = "Another managed profile already uses this file: " + path;
                 return;
@@ -192,7 +179,7 @@ public static class InstallationPlanner {
                 conflict = "A directory occupies a required file path. Resolve it before installing: " + path;
 
             ExistingFile? previous = owned == null && file.Exists ? new(file.LinkTarget) : null;
-            links.Add(new(path, target, previous) { ExpectedOwnedTarget = owned?.Target });
+            links.Add(new(path, destination.Target, previous) { ExpectedOwnedTarget = owned?.Target });
         }
 
         GameFileInspection InspectFile(string path) {
@@ -202,6 +189,21 @@ public static class InstallationPlanner {
                 inspectedFiles.Add(fullPath, file);
             }
             return file;
+        }
+    }
+
+    private static void ValidateRecordedLinks(ManagerState state, GameProfile game) {
+        if (game.Links.Count == 0)
+            return;
+
+        if (!Path.IsPathFullyQualified(game.Executable) || !Path.IsPathFullyQualified(game.Directory)
+            || !game.HasDefinedRenderSettings())
+            throw new InvalidDataException("Cannot verify the game's recorded installation links.");
+
+        LocalFiles.ContainedPath(state.Paths.Profiles, game.Directory);
+        foreach (OwnedLink link in game.Links) {
+            if (!CanManageRecordedLink(state, game, link))
+                throw new IOException("Cannot verify ownership of a recorded game link; preserving it: " + link.Path);
         }
     }
 

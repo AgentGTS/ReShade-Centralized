@@ -24,20 +24,9 @@ internal sealed class DarkComboBox : ComboBox {
         if (highlighted && SystemInformation.HighContrast)
             foreground = SystemColors.HighlightText;
 
-        using var fill = new SolidBrush(background);
-        e.Graphics.FillRectangle(fill, e.Bounds);
         string? text = e.Index >= 0 ? GetItemText(Items[e.Index]) : Text;
-        Rectangle textBounds = Rectangle.Inflate(e.Bounds, -6, 0);
-        TextRenderer.DrawText(
-            e.Graphics,
-            text,
-            e.Font,
-            textBounds,
-            foreground,
-            TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-
-        if ((e.State & DrawItemState.Focus) != 0)
-            ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(e.Bounds, -1, -1), foreground, background);
+        DarkTheme.DrawListItem(e, text, Rectangle.Inflate(e.Bounds, -6, 0), foreground, background,
+            TextFormatFlags.EndEllipsis);
     }
 }
 
@@ -45,13 +34,7 @@ internal sealed class ThemedCheckBox : CheckBox {
     public ThemedCheckBox() {
         FlatStyle = FlatStyle.Flat;
         UseVisualStyleBackColor = false;
-        SetStyle(
-            ControlStyles.UserPaint
-            | ControlStyles.AllPaintingInWmPaint
-            | ControlStyles.OptimizedDoubleBuffer
-            | ControlStyles.ResizeRedraw
-            | ControlStyles.Opaque,
-            true);
+        SetStyle(DarkTheme.OwnerPaint | ControlStyles.ResizeRedraw | ControlStyles.Opaque, true);
     }
 
     public override Size GetPreferredSize(Size proposedSize) {
@@ -79,13 +62,8 @@ internal sealed class ThemedCheckBox : CheckBox {
             Padding.Top,
             Math.Max(0, ClientSize.Width - Padding.Horizontal - size - gap),
             ClientSize.Height - Padding.Vertical);
-        TextRenderer.DrawText(
-            e.Graphics,
-            Text,
-            Font,
-            textBounds,
-            Enabled ? ForeColor : DarkTheme.Muted,
-            TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        TextRenderer.DrawText(e.Graphics, Text, Font, textBounds, Enabled ? ForeColor : DarkTheme.Muted,
+            DarkTheme.ItemText | TextFormatFlags.SingleLine);
 
         if (Focused && ShowFocusCues)
             ControlPaint.DrawFocusRectangle(e.Graphics, textBounds, ForeColor, BackColor);

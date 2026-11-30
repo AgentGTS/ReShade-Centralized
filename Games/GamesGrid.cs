@@ -4,19 +4,20 @@ namespace ReShadeCentralized;
 
 internal sealed class GamesGrid : AppGrid {
     public GamesGrid() {
-        DoubleBuffered = true;
-        AutoGenerateColumns = false;
-        AddColumn("Id", "Id").Visible = false;
+        AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.DisplayedCells;
+        ReadOnly = true;
+        Margin = Padding.Empty;
+        AddColumn("Id").Visible = false;
         AddWarningColumn("InstallationWarning", "Installation status");
         AddWarningColumn("ShaderWarning", "Preset shader status");
         ShowCellToolTips = true;
         DataGridViewColumn name = AddColumn("Name", "Game");
         name.DefaultCellStyle.Padding = new Padding(4, 2, 8, 2);
         name.HeaderCell.Style.Padding = new Padding(4, 0, 8, 0);
-        AddColumn("API", "API");
-        AddColumn("Build", "Build");
+        AddColumn("API");
+        AddColumn("Build");
         AddColumn("Architecture", "Arch.");
-        AddColumn("Executable", "Executable");
+        AddColumn("Executable");
     }
 
     private void AddWarningColumn(string name, string description) {
@@ -29,37 +30,22 @@ internal sealed class GamesGrid : AppGrid {
         status.ToolTipText = description;
     }
 
-    private DataGridViewColumn AddColumn(string name, string heading) {
-        var column = new DataGridViewTextBoxColumn {
-            Name = name,
-            DataPropertyName = name,
-            HeaderText = heading
-        };
-        Columns.Add(column);
-        return column;
-    }
+    private DataGridViewColumn AddColumn(string name, string? heading = null) =>
+        AddGridColumn(new DataGridViewTextBoxColumn { DataPropertyName = name }, name, heading);
 
     protected override void OnCellPainting(DataGridViewCellPaintingEventArgs e) {
         base.OnCellPainting(e);
-        if (e.RowIndex < 0 || e.ColumnIndex < 0
-            || Columns[e.ColumnIndex].Name is not ("InstallationWarning" or "ShaderWarning"))
+        if (!IsWarningCell(e.RowIndex, e.ColumnIndex))
             return;
 
         e.Paint(e.ClipBounds, e.PaintParts & ~DataGridViewPaintParts.ContentForeground);
-        if (e.Value is string { Length: > 0 }) {
-            int size = LogicalToDeviceUnits(16);
-            var bounds = new Rectangle(e.CellBounds.Left + ((e.CellBounds.Width - size) / 2),
-                e.CellBounds.Top + ((e.CellBounds.Height - size) / 2), size, size);
-            if (e.Graphics != null) {
-                Color color = Columns[e.ColumnIndex].Name == "InstallationWarning"
-                    ? DarkTheme.Danger
-                    : DarkTheme.Warning;
-                if (SystemInformation.HighContrast) {
-                    color = (e.State & DataGridViewElementStates.Selected) != 0
-                        ? SystemColors.HighlightText : SystemColors.WindowText;
-                }
-                WarningIcon.Draw(e.Graphics, bounds, color);
+        if (e.Graphics != null && e.Value is string { Length: > 0 }) {
+            Color color = Columns[e.ColumnIndex].Name == "InstallationWarning" ? DarkTheme.Danger : DarkTheme.Warning;
+            if (SystemInformation.HighContrast) {
+                color = (e.State & DataGridViewElementStates.Selected) != 0
+                    ? SystemColors.HighlightText : SystemColors.WindowText;
             }
+            StatusIcon.Draw(e.Graphics, CenterCell(e.CellBounds), color, ApiCheckState.Warning);
         }
 
         e.Handled = true;
@@ -71,21 +57,21 @@ internal sealed class GamesGrid : AppGrid {
 
         base.OnDataBindingComplete(e);
         foreach (DataGridViewRow row in Rows) {
-            foreach (string name in new[] { "InstallationWarning", "ShaderWarning" }) {
-                DataGridViewCell cell = row.Cells[name];
-                cell.ToolTipText = cell.Value as string ?? "";
-            }
+            UpdateToolTip(row.Cells["InstallationWarning"]);
+            UpdateToolTip(row.Cells["ShaderWarning"]);
         }
     }
 
     protected override void OnCellValueChanged(DataGridViewCellEventArgs e) {
         base.OnCellValueChanged(e);
-        if (e.RowIndex >= 0 && e.ColumnIndex >= 0
-            && Columns[e.ColumnIndex].Name is "InstallationWarning" or "ShaderWarning") {
-            DataGridViewCell cell = Rows[e.RowIndex].Cells[e.ColumnIndex];
-            cell.ToolTipText = cell.Value as string ?? "";
-        }
+        if (IsWarningCell(e.RowIndex, e.ColumnIndex))
+            UpdateToolTip(Rows[e.RowIndex].Cells[e.ColumnIndex]);
     }
+
+    private static void UpdateToolTip(DataGridViewCell cell) => cell.ToolTipText = cell.Value as string ?? "";
+
+    private bool IsWarningCell(int row, int column) =>
+        row >= 0 && column >= 0 && Columns[column].Name is "InstallationWarning" or "ShaderWarning";
 
     protected override void OnPaint(PaintEventArgs e) {
         base.OnPaint(e);
@@ -95,6 +81,6 @@ internal sealed class GamesGrid : AppGrid {
         int center = ColumnHeadersHeight + ((Height - ColumnHeadersHeight) / 2);
         var titleBounds = new Rectangle(16, center - 16, Width - 32, 32);
         TextRenderer.DrawText(e.Graphics, "No games", DarkTheme.HeadingFont, titleBounds,
-            DarkTheme.Text, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            DarkTheme.Text, DarkTheme.CenteredText);
     }
 }

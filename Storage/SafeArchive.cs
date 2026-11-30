@@ -50,19 +50,7 @@ public static class SafeArchive {
             entries.Add((entry, target));
         }
 
-        long expanded = 0;
-        byte[] buffer = new byte[81920];
-        foreach ((ZipArchiveEntry entry, string target) in entries) {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (entry.Name.Length == 0) {
-                LocalFiles.CheckParents(Path.Combine(target, "check"));
-                Directory.CreateDirectory(target);
-            } else {
-                LocalFiles.CheckParents(target);
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                CopyEntry(entry, target, buffer, MaximumExpandedBytes, ref expanded, cancellationToken);
-            }
-        }
+        ExtractEntries(entries, MaximumExpandedBytes, cancellationToken);
     }
 
     public static void ExtractInstaller(
@@ -78,8 +66,7 @@ public static class SafeArchive {
         while (input.Length - input.Position >= block.Length) {
             cancellationToken.ThrowIfCancellationRequested();
             input.ReadExactly(block);
-            if (block[0] != 0x50 || block[1] != 0x4B || block[2] != 3 || block[3] != 4
-                || !block.Skip(4).Take(26).Any(item => item != 0))
+            if (!block.AsSpan().StartsWith("PK\u0003\u0004"u8) || block.AsSpan(4, 26).IndexOfAnyExcept((byte)0) == -1)
                 continue;
 
             using var payload = new PayloadStream(input, input.Position - block.Length);
@@ -98,30 +85,35 @@ public static class SafeArchive {
                 entries.Add(matches[0]);
             }
 
-            LocalFiles.CheckParents(Path.Combine(destination, "check"));
-            Directory.CreateDirectory(destination);
-            long expanded = 0;
-            byte[] buffer = new byte[81920];
-            foreach (ZipArchiveEntry entry in entries) {
-                cancellationToken.ThrowIfCancellationRequested();
-                CopyEntry(entry, Path.Combine(destination, entry.FullName), buffer,
-                    MaximumInstallerEntryBytes * entries.Count,
-                    ref expanded, cancellationToken);
-            }
-
+            LocalFiles.CreateDirectory(destination);
+            ExtractEntries(entries.Select(entry => (entry, Path.Combine(destination, entry.FullName))),
+                MaximumInstallerEntryBytes * entries.Count, cancellationToken, createParents: false);
             return;
         }
 
         throw new InvalidDataException("No appended ReShade ZIP payload was found.");
     }
 
-    private static void CopyEntry(
-        ZipArchiveEntry entry,
-        string target,
-        byte[] buffer,
-        long maximumBytes,
-        ref long expanded,
-        CancellationToken cancellationToken) {
+    private static void ExtractEntries(IEnumerable<(ZipArchiveEntry Entry, string Target)> entries,
+        long maximumBytes, CancellationToken cancellationToken, bool createParents = true) {
+        byte[] buffer = new byte[81920];
+        long expanded = 0;
+        foreach ((ZipArchiveEntry entry, string target) in entries) {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (createParents) {
+                if (entry.Name.Length == 0) {
+                    LocalFiles.CreateDirectory(target);
+                    continue;
+                }
+                LocalFiles.CheckParents(target);
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            }
+            CopyEntry(entry, target, buffer, maximumBytes, ref expanded, cancellationToken);
+        }
+    }
+
+    private static void CopyEntry(ZipArchiveEntry entry, string target, byte[] buffer,
+        long maximumBytes, ref long expanded, CancellationToken cancellationToken) {
         LocalFiles.CheckParents(target);
         using Stream source = entry.Open();
         using FileStream output = new(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);

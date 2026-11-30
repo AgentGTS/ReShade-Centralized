@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using static ReShadeCentralized.GameFiles;
 
 namespace ReShadeCentralized;
@@ -11,7 +10,7 @@ public sealed class GameLibrary(CentralStorage storage, VulkanService vulkan) {
         bool replaceExisting = false) {
         string displayName = string.IsNullOrWhiteSpace(request.Executable) ? request.Name :
             Path.GetFileName(request.Executable);
-        return storage.ChangeAsync("Install / repair " + displayName, (updatedState, transaction) => {
+        return storage.ChangeSyncAsync("Install / repair " + displayName, (updatedState, transaction) => {
             GameProfile? existing = updatedState.Games.SingleOrDefault(gameItem => gameItem.Id == request.Id);
             GameProfile game = request.Clone();
             game.Links = existing?.Links ?? [];
@@ -28,23 +27,17 @@ public sealed class GameLibrary(CentralStorage storage, VulkanService vulkan) {
                 vulkan.Enable(updatedState, transaction, game, existing?.Api == RenderApi.Vulkan ? existing.Executable : null);
             else if (updatedState.VulkanManaged && existing?.Api == RenderApi.Vulkan)
                 vulkan.WriteApps(updatedState, transaction, enroll: false);
-
-            return Task.CompletedTask;
         }, cancellationToken);
     }
 
-    public async Task<UnregisterResult> UnregisterAsync(string id, CancellationToken cancellationToken) {
-        UnregisterResult? result = null;
-        await storage.ChangeAsync("Unregister game", (updatedState, transaction) => {
+    public Task<UnregisterResult> UnregisterAsync(string id, CancellationToken cancellationToken) =>
+        storage.ChangeSyncAsync("Unregister game", (updatedState, transaction) => {
             GameProfile game = updatedState.Games.Single(gameItem => gameItem.Id == id);
-            result = GameRemoval.Remove(updatedState, game, transaction, cancellationToken);
+            UnregisterResult result = GameRemoval.Remove(updatedState, game, transaction, cancellationToken);
             updatedState.Games.Remove(game);
             vulkan.UnregisterGame(updatedState, game, transaction, result);
-
-            return Task.CompletedTask;
+            return result;
         }, cancellationToken);
-        return result!;
-    }
 
 }
 
@@ -74,26 +67,17 @@ public static class GameDeployment {
         game.Name = Path.GetFileName(game.Executable);
         game.Directory = plan.ProfileDirectory;
         game.Architecture = plan.Architecture;
-        string dll = Path.Combine(state.Paths.Binaries(game.Build), RuntimeFileName(game.Architecture));
+        string dll = RuntimePath(state.Paths, game.Build, game.Architecture);
         if (!PortableExecutable.IsReShade(dll) || PortableExecutable.Architecture(dll) != game.Architecture) {
             throw new IOException($"The {DisplayNames.For(game.Build)} runtime for {game.Architecture} " +
                 "is missing or invalid. " +
                 "Open Runtime & storage > Update ReShade, then retry Games > Install game or Repair / edit.");
         }
 
-        string? initial = null;
-        if (plan.ConfigurationSource != null) {
-            byte[] configuration = ConfigurationService.ReadConfigurationBytes(plan.ConfigurationSource);
-            if (Convert.ToHexString(SHA256.HashData(configuration)) != plan.ConfigurationSourceHash)
-                throw new IOException("The selected configuration changed; review installation again.");
-
-            initial = ConfigurationService.ReadConfigurationText(configuration);
-        }
+        string? initial = plan.ConfigurationSource == null ? null : ConfigurationService.ReadConfigurationText(
+            ReadReviewedBytes(plan.ConfigurationSource, plan.ConfigurationSourceHash, "configuration"));
         if (initial != null && plan.PresetSource != null) {
-            byte[] preset = ConfigurationService.ReadConfigurationBytes(plan.PresetSource);
-            if (Convert.ToHexString(SHA256.HashData(preset)) != plan.PresetSourceHash)
-                throw new IOException("The selected preset changed; review installation again.");
-
+            byte[] preset = ReadReviewedBytes(plan.PresetSource, plan.PresetSourceHash, "preset");
             if (!transaction.WriteBytesIfAbsent(ConfigurationService.DefaultPresetPath(game), preset)) {
                 throw new IOException("The profile already has a preset; preserving it. " +
                     "Review the existing profile before importing another preset.");
@@ -101,34 +85,23 @@ public static class GameDeployment {
         }
 
         ConfigurationService.Update(state, game, transaction, initial);
-        foreach (OwnedLink old in game.Links) {
-            if (plan.Links.Any(link => LocalFiles.Same(link.Path, old.Path)))
-                continue;
-
-            if ((LocalFiles.Exists(old.Path) || Directory.Exists(old.Path))
+        foreach (OwnedLink old in plan.ObsoleteLinks) {
+            if (LocalFiles.Occupied(old.Path)
                 && !transaction.DeleteIfUnchanged(old.Path, expectedTarget: old.Target))
                 throw new IOException("Cannot remove a replaced managed link: " + old.Path);
         }
 
-        foreach (InstallationLink link in plan.Links) {
+        foreach (InstallationLink link in plan.Links)
             InstallLink(link, transaction);
-        }
         game.Links = plan.Links.Select(link => new OwnedLink(link.Path, link.Target)).ToList();
     }
 
-    internal static void ValidateRecordedLinks(ManagerState state, GameProfile game) {
-        if (game.Links.Count == 0)
-            return;
+    private static byte[] ReadReviewedBytes(string path, string? hash, string description) {
+        byte[] bytes = ConfigurationService.ReadConfigurationBytes(path);
+        if (LocalFiles.HashBytes(bytes) != hash)
+            throw new IOException($"The selected {description} changed; review installation again.");
 
-        if (!Path.IsPathFullyQualified(game.Executable) || !Path.IsPathFullyQualified(game.Directory)
-            || !Enum.IsDefined(game.Api) || !Enum.IsDefined(game.Build) || !Enum.IsDefined(game.Architecture))
-            throw new InvalidDataException("Cannot verify the game's recorded installation links.");
-
-        LocalFiles.Contained(state.Paths.Profiles, Path.GetRelativePath(state.Paths.Profiles, game.Directory));
-        foreach (OwnedLink link in game.Links) {
-            if (!IsInstallationLink(state.Paths, game, link) || IsClaimedByAnotherProfile(state, game, link.Path))
-                throw new IOException("Cannot verify ownership of a recorded game link; preserving it: " + link.Path);
-        }
+        return bytes;
     }
 
 }
@@ -159,15 +132,13 @@ public static class GameRemoval {
                 }
 
                 LocalFiles.CheckParents(link.Path);
-                if (!LocalFiles.Exists(link.Path) && !Directory.Exists(link.Path))
+                if (!LocalFiles.Occupied(link.Path))
                     continue;
 
-                if (!recorded || !GameFiles.IsInstallationLink(state.Paths, game, link)
-                    || GameFiles.IsClaimedByAnotherProfile(state, game, link.Path)
+                if (!recorded || !CanManageRecordedLink(state, game, link)
                     || !transaction.DeleteIfUnchanged(link.Path, expectedTarget: link.Target))
                     Preserve(link.Path);
-            } catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or
-                NotSupportedException or System.Security.SecurityException) {
+            } catch (Exception error) when (LocalFiles.IsPathError(error)) {
                 throw new IOException("Cannot safely remove managed link: " + link.Path, error);
             }
         }
@@ -191,16 +162,13 @@ public static class GameRemoval {
             || !Path.IsPathFullyQualified(game.Directory)
             || !Path.IsPathFullyQualified(game.Executable)
             || !Inside(state.Paths.Profiles, game.Directory)
-            || !Enum.IsDefined(game.Api)
-            || !Enum.IsDefined(game.Build)
-            || !Enum.IsDefined(game.Architecture)) {
+            || !game.HasDefinedRenderSettings()) {
             throw new InvalidDataException(
                 "Cannot safely unregister: the game's storage or installation path is invalid.");
         }
 
-        string relative = Path.GetRelativePath(state.Paths.Profiles, game.Directory);
-        LocalFiles.Contained(state.Paths.Profiles, relative);
-        LocalFiles.CheckParents(Path.Combine(game.Directory, "check"));
+        LocalFiles.ContainedPath(state.Paths.Profiles, game.Directory);
+        LocalFiles.CheckDirectory(game.Directory);
         if (state.Games.Any(other => other.Id != game.Id
             && (LocalFiles.Same(other.Directory, game.Directory)
                 || Inside(game.Directory, other.Directory)
@@ -221,10 +189,7 @@ public static class GameRemoval {
             result.PreservedFiles.Add(config);
         else if (File.Exists(config)) {
             try {
-                var document = new IniDocument(ConfigurationService.ReadConfigurationText(
-                    ConfigurationService.ReadConfigurationBytes(config)));
-                string? selected = ConfigurationService.SelectedPreset(document, game.Directory);
-                if (selected != null)
+                if (ConfigurationService.ReadSelectedPreset(config, game.Directory) is { } selected)
                     candidates.Add(selected);
             } catch (InvalidDataException) {
                 result.PreservedFiles.Add(config);
@@ -232,50 +197,42 @@ public static class GameRemoval {
         }
 
         var presets = new List<(string, string)>();
-        // Only inspect other profiles when there is a preset that could be deleted.
         var otherPresets = new Lazy<HashSet<string>?>(() => PresetsUsedByOtherGames(state, game));
         foreach (string path in candidates) {
-            if (!Inside(game.Directory, path) || LocalFiles.Same(path, config)) {
-                result.PreservedFiles.Add(path);
-                continue;
+            if (Inside(game.Directory, path) && !LocalFiles.Same(path, config)) {
+                LocalFiles.CheckParents(path);
+                if (LocalFiles.Link(path) == null && !Directory.Exists(path)) {
+                    if (!File.Exists(path))
+                        continue;
+
+                    if (ReadPreset(path) is { } contents && otherPresets.Value is { } referenced
+                        && !referenced.Contains(LocalFiles.NormalizePath(path))) {
+                        presets.Add((path, LocalFiles.HashBytes(contents)));
+                        continue;
+                    }
+                }
             }
 
-            LocalFiles.CheckParents(path);
-            if (LocalFiles.Link(path) != null || Directory.Exists(path)) {
-                result.PreservedFiles.Add(path);
-                continue;
-            }
-
-            if (!File.Exists(path))
-                continue;
-
-            string extension = Path.GetExtension(path);
-            if (!(extension.Equals(".ini", StringComparison.OrdinalIgnoreCase)
-                || extension.Equals(".txt", StringComparison.OrdinalIgnoreCase))) {
-                result.PreservedFiles.Add(path);
-                continue;
-            }
-
-            byte[] contents;
-            IniDocument preset;
-            try {
-                contents = ConfigurationService.ReadConfigurationBytes(path);
-                preset = new IniDocument(ConfigurationService.ReadConfigurationText(contents));
-            } catch (InvalidDataException) {
-                result.PreservedFiles.Add(path);
-                continue;
-            }
-            if ((preset.Get("", "Techniques") == null && preset.Get("", "TechniqueSorting") == null)
-                || otherPresets.Value is not { } referenced
-                || referenced.Contains(LocalFiles.NormalizePath(path))) {
-                result.PreservedFiles.Add(path);
-                continue;
-            }
-
-            presets.Add((path, Convert.ToHexString(SHA256.HashData(contents))));
+            result.PreservedFiles.Add(path);
         }
 
         return presets;
+    }
+
+    private static byte[]? ReadPreset(string path) {
+        string extension = Path.GetExtension(path);
+        if (!extension.Equals(".ini", StringComparison.OrdinalIgnoreCase)
+            && !extension.Equals(".txt", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        try {
+            byte[] contents = ConfigurationService.ReadConfigurationBytes(path);
+            IniDocument preset = ConfigurationService.ParseConfiguration(contents);
+            return preset.Get("", "Techniques") != null || preset.Get("", "TechniqueSorting") != null
+                ? contents : null;
+        } catch (InvalidDataException) {
+            return null;
+        }
     }
 
     private static HashSet<string>? PresetsUsedByOtherGames(ManagerState state, GameProfile game) {
@@ -287,12 +244,9 @@ public static class GameRemoval {
                 return null;
 
             try {
-                var document = new IniDocument(ConfigurationService.ReadConfigurationText(
-                    ConfigurationService.ReadConfigurationBytes(config)));
-                if (ConfigurationService.SelectedPreset(document, other.Directory) is string selected)
+                if (ConfigurationService.ReadSelectedPreset(config, other.Directory) is { } selected)
                     presets.Add(LocalFiles.NormalizePath(selected));
-            } catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException
-                or ArgumentException or NotSupportedException or System.Security.SecurityException) {
+            } catch (Exception error) when (error is InvalidDataException || LocalFiles.IsPathError(error)) {
                 return null;
             }
         }
@@ -300,7 +254,6 @@ public static class GameRemoval {
         return presets;
     }
 
-    private static bool Inside(string directory, string path) => Path.GetFullPath(path).StartsWith(
-        Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar,
-        StringComparison.OrdinalIgnoreCase);
+    private static bool Inside(string directory, string path) =>
+        LocalFiles.IsBelow(Path.GetFullPath(path), Path.GetFullPath(directory));
 }

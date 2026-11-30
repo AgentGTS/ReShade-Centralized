@@ -6,6 +6,7 @@ public sealed class ShaderCatalog(Downloads downloads, StateStore store) {
     public const string CatalogUrl =
         "https://raw.githubusercontent.com/crosire/reshade-shaders/list/EffectPackages.ini";
     public const string CacheName = "CatalogCache.ini";
+    private string CachePath => Path.Combine(store.DirectoryPath, CacheName);
 
     public static string CanonicalRepository(string url) =>
         url.TrimEnd('/').ToLowerInvariant().Replace("radegast-ffxiv/reshade-shaders", "radegast-ffxiv/warp-fx")
@@ -59,8 +60,7 @@ public sealed class ShaderCatalog(Downloads downloads, StateStore store) {
         IProgress<string>? progress,
         CancellationToken cancellationToken) {
         cancellationToken.ThrowIfCancellationRequested();
-        List<ShaderPackage>? cached = ReadCachedCatalog(progress);
-        if (cached != null)
+        if (ReadCachedCatalog(progress) is { } cached)
             return Task.FromResult(cached);
 
         return RefreshAsync(() => {
@@ -76,12 +76,11 @@ public sealed class ShaderCatalog(Downloads downloads, StateStore store) {
         Func<List<ShaderPackage>>? fallback,
         IProgress<string>? progress,
         CancellationToken cancellationToken) =>
-        CatalogCache.RefreshAsync(downloads, CatalogUrl, Path.Combine(store.DirectoryPath, CacheName),
+        CatalogCache.RefreshAsync(downloads, CatalogUrl, CachePath,
             ParseRequired, fallback, progress, cancellationToken);
 
     private List<ShaderPackage>? ReadCachedCatalog(IProgress<string>? progress) {
-        if (!store.IsSelected
-            || CatalogCache.Read(Path.Combine(store.DirectoryPath, CacheName), progress) is not string cached)
+        if (!store.IsSelected || CatalogCache.Read(CachePath, progress) is not string cached)
             return null;
 
         try {

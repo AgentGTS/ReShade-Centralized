@@ -12,13 +12,9 @@ internal static class FatalErrors {
     private static int handling;
     private static readonly string LogPath = Path.Combine(AppContext.BaseDirectory, "Crash.log");
 
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern SafeFileHandle CreateFileW(
-        string name, uint access, FileShare share, IntPtr security, FileMode creation, uint flags, IntPtr template);
-
     private static void AppendLog(string path, string text) {
         LocalFiles.CheckParents(path);
-        using SafeFileHandle handle = CreateFileW(path, FileAppendData, FileShare.Read, IntPtr.Zero,
+        using SafeFileHandle handle = LocalFiles.CreateFileW(path, FileAppendData, FileShare.Read, IntPtr.Zero,
             FileMode.OpenOrCreate, FileFlagOpenReparsePoint | FileAttributeNormal, IntPtr.Zero);
         if (handle.IsInvalid)
             throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -44,9 +40,7 @@ internal static class FatalErrors {
             AppendLog(LogPath, DateTimeOffset.Now.ToString("O") + Environment.NewLine + error +
                 Environment.NewLine + Environment.NewLine);
         } catch (Exception) {
-            // Logging must never prevent fatal termination, including when the app drive is unavailable.
         } finally {
-            // Do not resume an application after an unhandled failure. Pending journals remain recoverable.
             ProcessTermination.Exit(1);
         }
     }

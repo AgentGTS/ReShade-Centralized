@@ -14,18 +14,14 @@ public sealed class Downloads : IDisposable {
     }
 
     private async Task<HttpResponseMessage> ResponseAsync(Uri uri, CancellationToken cancellationToken) {
-        HttpResponseMessage response = await client.GetAsync(
-            uri,
-            HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken);
+        Task<HttpResponseMessage> GetAsync(Uri address) =>
+            client.GetAsync(address, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
 
+        HttpResponseMessage response = await GetAsync(uri);
         if (response.StatusCode == System.Net.HttpStatusCode.Forbidden
             && uri.Host.Equals("reshade.me", StringComparison.OrdinalIgnoreCase)) {
             response.Dispose();
-            response = await client.GetAsync(
-                new UriBuilder(uri) { Host = "www.reshade.me" }.Uri,
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken);
+            response = await GetAsync(new UriBuilder(uri) { Host = "www.reshade.me" }.Uri);
         }
 
         return response;

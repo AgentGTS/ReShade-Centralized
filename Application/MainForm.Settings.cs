@@ -22,10 +22,13 @@ public sealed partial class MainForm {
     private readonly DarkComboBox vulkanBuildSelector = new() {
         DropDownStyle = ComboBoxStyle.DropDownList,
         Anchor = AnchorStyles.Left,
-        Width = 260
+        AccessibleName = "Global Vulkan build",
+        Width = 260,
+        Margin = new Padding(0, 0, 8, 8)
     };
 
     private readonly VulkanGamesList vulkanGamesList = new() {
+        AccessibleName = "Existing Vulkan consumers",
         Width = 800,
         Height = 105
     };
@@ -55,26 +58,19 @@ public sealed partial class MainForm {
             Margin = Padding.Empty
         };
 
-        var sections = new TableLayoutPanel {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 1,
-            Padding = new Padding(0, 0, 8, 0)
-        };
-        sections.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        TableLayoutPanel sections = DialogLayout.FillColumn();
+        sections.Dock = DockStyle.Top;
+        sections.AutoSize = true;
+        sections.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        sections.Padding = new Padding(0, 0, 8, 0);
         viewport.Controls.Add(sections);
         layout.Controls.Add(viewport, 0, 0);
         layout.SetRowSpan(viewport, 3);
 
-        TableLayoutPanel runtime = CreateSection(sections, "ReShade runtime");
-        AddSectionRow(runtime, versionsLabel);
-        FlowLayoutPanel runtimeCommands = CreateCommandBar();
-        runtimeCommands.Controls.Add(CreateActionButton("Update ReShade", OnUpdateReShadeAsync, primary: true));
-        runtimeCommands.Controls.Add(CreateActionButton("Import downloaded installers...", ImportRuntimeAsync));
-        AddSectionRow(runtime, runtimeCommands);
+        CreateSection(sections, "ReShade runtime", versionsLabel, DialogLayout.CommandBar(
+            CreateActionButton("Update ReShade", OnUpdateReShadeAsync, primary: true),
+            CreateActionButton("Import downloaded installers...", ImportRuntimeAsync)));
 
-        TableLayoutPanel vulkan = CreateSection(sections, "Vulkan \u2014 all games");
         var vulkanStatus = new TableLayoutPanel {
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
@@ -88,51 +84,32 @@ public sealed partial class MainForm {
         vulkanStatus.Controls.Add(vulkanStatusLabel, 1, 0);
         vulkanStatus.SizeChanged += (_, _) => vulkanStatusLabel.MaximumSize =
             new Size(Math.Max(1, vulkanStatus.ClientSize.Width - LogicalToDeviceUnits(24)), 0);
-        AddSectionRow(vulkan, vulkanStatus);
-
         vulkanBuildSelector.Items.AddRange(RuntimeService.Builds.Cast<object>().ToArray());
         vulkanBuildSelector.SelectedItem = RuntimeBuild.Standard;
-        vulkanBuildSelector.AccessibleName = "Global Vulkan build";
 
-        FlowLayoutPanel vulkanCommands = CreateCommandBar();
-        vulkanBuildSelector.Margin = new Padding(0, 0, 8, 8);
-        vulkanCommands.Controls.Add(vulkanBuildSelector);
-        vulkanCommands.Controls.Add(CreateActionButton("Apply / repair", OnApplyRepairVulkanAsync));
-        vulkanCommands.Controls.Add(CreateActionButton(
-            "Remove app-owned layers...", OnRemoveVulkanLayersAsync,
-            isAvailable: () => storage.State is { OwnedVulkanRegistrations.Count: > 0 } state
-                && !state.Games.Any(game => game.Api == RenderApi.Vulkan)));
-        AddSectionRow(vulkan, vulkanCommands);
+        CreateSection(sections, "Vulkan \u2014 all games", vulkanStatus,
+            DialogLayout.CommandBar(vulkanBuildSelector, CreateActionButton("Apply / repair", OnApplyRepairVulkanAsync),
+                CreateActionButton("Remove app-owned layers...", OnRemoveVulkanLayersAsync,
+                    isAvailable: () => storage.State is { OwnedVulkanRegistrations.Count: > 0 } state
+                        && !state.Games.Any(game => game.Api == RenderApi.Vulkan))));
 
-        TableLayoutPanel externalGames = CreateSection(sections, "Vulkan games");
-        vulkanGamesList.AccessibleName = "Existing Vulkan consumers";
-        AddSectionRow(externalGames, vulkanGamesList);
-
-        FlowLayoutPanel consumerCommands = CreateCommandBar();
-        consumerCommands.Controls.Add(CreateActionButton("Manage game...", OnAdoptSelectedGameAsync,
-            isAvailable: () => vulkanGamesList.SelectedItem is VulkanGameEntry { IsManaged: false }));
+        CreateSection(sections, "Vulkan games", vulkanGamesList,
+            DialogLayout.CommandBar(CreateActionButton("Manage game...", OnAdoptSelectedGameAsync,
+                isAvailable: () => vulkanGamesList.SelectedItem is VulkanGameEntry { IsManaged: false })));
         vulkanGamesList.SelectedIndexChanged += (_, _) => UpdateActionAvailability();
-        AddSectionRow(externalGames, consumerCommands);
 
-        TableLayoutPanel storageSection = CreateSection(sections, "Central storage");
-        AddSectionRow(storageSection, storageLabel);
-        FlowLayoutPanel storageCommands = CreateCommandBar();
-        storageCommands.Controls.Add(CreateActionButton("Open central folder",
-            () => OpenFolder(storage.RequireState().Paths.Root)));
-        AddSectionRow(storageSection, storageCommands);
+        CreateSection(sections, "Central storage", storageLabel,
+            DialogLayout.CommandBar(CreateActionButton("Open central folder",
+                () => OpenFolder(storage.RequireState().Paths.Root))));
     }
 
     private async Task ImportRuntimeAsync() {
-        string? standard = DialogLayout.PickFile(
-            this,
-            "ReShade installer|*.exe",
-            "Select the standard official ReShade installer");
+        const string installerFilter = "ReShade installer|*.exe";
+        string? standard = DialogLayout.PickFile(this, installerFilter, "Select the standard official ReShade installer");
         if (standard == null)
             return;
 
-        string? addon = DialogLayout.PickFile(
-            this,
-            "ReShade installer|*.exe",
+        string? addon = DialogLayout.PickFile(this, installerFilter,
             $"Select the official {DisplayNames.For(RuntimeBuild.FullAddon)} ReShade installer");
         if (addon == null)
             return;
@@ -143,8 +120,8 @@ public sealed partial class MainForm {
     }
 
     private bool CanRefreshVulkanStatus() =>
-        tabs.SelectedIndex == 2 && operationCancellation == null && !storageControlsLocked && !storageLoadFailed
-        && !closeAfterOperation && !IsDisposed && !Disposing;
+        tabs.SelectedIndex == SettingsTabIndex && operationCancellation == null && !storageControlsLocked
+        && !storageLoadFailed && !IsClosing;
 
     private async Task RefreshVulkanStatusAsync() {
         ViewPresentation? current = presentation;
@@ -174,7 +151,8 @@ public sealed partial class MainForm {
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         vulkanGamesList.SetEntries(inspection.Consumers.Select(executable => new VulkanGameEntry(
             executable,
-            managed is { Count: > 0 } && managed.Contains(LocalFiles.NormalizePath(executable)))));
+            managed is { Count: > 0 } && VulkanService.NormalizeConsumerPath(executable) is { } path
+                && managed.Contains(path))));
 
         vulkanGamesList.Parent!.Visible = vulkanGamesList.Items.Count > 0;
         if (inspection.Error != null && inspection.Error != lastVulkanInspectionError)
@@ -216,16 +194,12 @@ public sealed partial class MainForm {
             cancellationToken => runtimes.UpdateRuntimeAsync(progress, cancellationToken));
 
     private async Task OnRemoveVulkanLayersAsync() {
-        if (MessageBox.Show(
-            this,
+        if (!ConfirmWarning(
             "Remove this app's shared Vulkan layer registrations?\n\n" +
             "Games outside the app that share this layer may lose ReShade. " +
             "Removal is blocked if games are still recorded as using it. " +
             "Other installers' registrations and all runtime files will be kept.",
-            "Remove app-owned Vulkan layers",
-            MessageBoxButtons.YesNo,
-            MessageBoxIcon.Warning,
-            MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            "Remove app-owned Vulkan layers"))
             return;
 
         await RunOperationAsync("Removing app-owned Vulkan layers", async cancellationToken => {
@@ -342,7 +316,7 @@ public sealed partial class MainForm {
         runtimeUpdateLabel.LinkClicked += (_, _) => {
             if (runtimeUpdateLabel.Links.Count > 0 && operationCancellation == null
                 && !storageControlsLocked && !closeAfterOperation)
-                tabs.SelectedIndex = 2;
+                tabs.SelectedIndex = SettingsTabIndex;
         };
         runtimeUpdateButton.Click += async (_, _) => await CheckRuntimeUpdatesAsync();
         runtimeUpdateToolTip.SetToolTip(runtimeUpdateButton, "Check for ReShade updates");
@@ -355,7 +329,7 @@ public sealed partial class MainForm {
     }
 
     private async Task CheckRuntimeUpdatesAsync() {
-        if (runtimeUpdateCancellation != null || closeAfterOperation || IsDisposed || Disposing)
+        if (runtimeUpdateCancellation != null || IsClosing)
             return;
 
         if (storage.State == null || storageLoadFailed) {
@@ -382,7 +356,7 @@ public sealed partial class MainForm {
             runtimeUpdateCancellation = null;
         }
 
-        if (IsDisposed || Disposing || closeAfterOperation)
+        if (IsClosing)
             return;
 
         runtimeUpdateButton.Enabled = !storageControlsLocked;
@@ -409,16 +383,7 @@ public sealed partial class MainForm {
         runtimeUpdateLabel.Text = "ReShade update unavailable";
         if (runtimeUpdateState == RuntimeUpdateState.Verified && latestRuntimeVersion is { } latest) {
             IEnumerable<string>? versions = presentation?.RuntimeVersions.Values;
-            bool noneInstalled = versions != null;
-            Version? newestInstalled = null;
-            foreach (string text in versions ?? []) {
-                noneInstalled &= text == RuntimeNotInstalled;
-                if (Version.TryParse(text, out Version? installed)) {
-                    var normalized = new Version(installed.Major, installed.Minor, Math.Max(0, installed.Build));
-                    if (newestInstalled == null || normalized > newestInstalled)
-                        newestInstalled = normalized;
-                }
-            }
+            Version? newestInstalled = versions?.Select(ParseInstalledVersion).Max();
 
             if (newestInstalled != null && newestInstalled < latest) {
                 runtimeUpdateLabel.Text = $"ReShade {latest} update available";
@@ -429,7 +394,7 @@ public sealed partial class MainForm {
                 runtimeUpdateLabel.Text = "ReShade is up to date";
                 description = $"At least one installed ReShade build is up to date with official stable version {latest}. " +
                     "Standard and add-on builds are compared using the newest known installed version.";
-            } else if (noneInstalled) {
+            } else if (versions?.All(version => version == RuntimeNotInstalled) == true) {
                 runtimeUpdateLabel.Text = $"Get ReShade {latest}";
                 canOpenRuntimeSettings = true;
                 description = $"ReShade {latest} is the latest stable release. Open Runtime & storage > " +
@@ -441,13 +406,15 @@ public sealed partial class MainForm {
         }
 
         runtimeUpdateIcon.Visible = canOpenRuntimeSettings;
-        runtimeUpdateLabel.LinkArea = canOpenRuntimeSettings
-            ? new LinkArea(0, runtimeUpdateLabel.Text.Length) : new LinkArea(0, 0);
+        runtimeUpdateLabel.LinkArea = new LinkArea(0, canOpenRuntimeSettings ? runtimeUpdateLabel.Text.Length : 0);
         runtimeUpdateLabel.AccessibleDescription = description;
         runtimeUpdateIcon.AccessibleDescription = description;
         runtimeUpdateToolTip.SetToolTip(runtimeUpdateLabel, description);
         runtimeUpdateToolTip.SetToolTip(runtimeUpdateIcon, description);
     }
+
+    private static Version? ParseInstalledVersion(string text) => Version.TryParse(text, out Version? version)
+        ? new Version(version.Major, version.Minor, Math.Max(0, version.Build)) : null;
 
     protected override void Dispose(bool disposing) {
         if (disposing) {

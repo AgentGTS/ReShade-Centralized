@@ -26,24 +26,7 @@ internal static class StateMigration {
 
         JsonObject document = parsed as JsonObject ??
             throw new InvalidDataException("Central storage settings must contain a JSON object.");
-        int version;
-
-        if (document["SchemaVersion"] is JsonValue value && value.TryGetValue<int>(out int number))
-            version = number;
-        else if (document["SchemaVersion"] is JsonValue stringValue
-            && stringValue.TryGetValue<string>(out string? versionText)
-            && int.TryParse(versionText, out number)) {
-            version = number;
-            changes.Add("Repaired the storage format version.");
-        } else if (document["SchemaVersion"] == null
-            && document["Paths"] is JsonObject
-            && document["Games"] is JsonArray) {
-            version = 2;
-            changes.Add("Recovered the missing storage format version.");
-        } else {
-            throw new InvalidDataException("Cannot identify this storage format. Restore a valid settings file " +
-                "or use a fresh setup.");
-        }
+        int version = ReadVersion(document, changes);
 
         if (version > StateStore.CurrentSchemaVersion)
             throw new InvalidDataException("This storage requires a newer app version. Update the app to open it.");
@@ -57,25 +40,20 @@ internal static class StateMigration {
             changes.Add($"Migrated central storage format {version} to {StateStore.CurrentSchemaVersion}.");
 
         document["SchemaVersion"] = StateStore.CurrentSchemaVersion;
-        EnsureObject(document, "Paths", changes);
-        var pathsNode = (JsonObject)document["Paths"]!;
+        JsonObject pathsNode = Ensure<JsonObject>(document, "Paths", changes);
         string root = Text(pathsNode, "Root");
 
         if (root.Length == 0 || root == ".") {
-            pathsNode["Root"] = directory;
-            changes.Add("Recovered the central storage path from the selected folder.");
+            Repair(pathsNode, "Root", directory, changes, "Recovered the central storage path from the selected folder.");
         } else if (!Path.IsPathFullyQualified(root) || !LocalFiles.Same(root, directory)) {
             throw new InvalidDataException("Storage settings refer to a different location: " + root +
                 ". Return storage to its original path before opening it; game links still use that path.");
         }
 
-        foreach (string key in ObjectSettings) {
-            EnsureObject(document, key, changes);
-        }
-
-        foreach (string key in ListSettings) {
-            EnsureArray(document, key, changes);
-        }
+        foreach (string key in ObjectSettings)
+            Ensure<JsonObject>(document, key, changes);
+        foreach (string key in ListSettings)
+            Ensure<JsonArray>(document, key, changes);
 
         CentralPaths paths = CentralPaths.At(directory);
 
@@ -87,7 +65,7 @@ internal static class StateMigration {
         foreach (JsonNode? entry in (JsonArray)document["Packages"]!) {
             JsonObject package = entry as JsonObject ??
                 throw new InvalidDataException("A shader package record is not an object.");
-            EnsureObject(package, "Files", changes);
+            Ensure<JsonObject>(package, "Files", changes);
         }
 
         ManagerState state = document.Deserialize<ManagerState>(ManagerState.Json) ??
@@ -106,11 +84,10 @@ internal static class StateMigration {
 
         int gameCount = state.Games.Count;
 
-        if (state.Games.Select(game => game.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() != gameCount
-            || state.Games.Select(game => game.Directory)
-                .Distinct(StringComparer.OrdinalIgnoreCase).Count() != gameCount
-            || state.Games.Select(game => Path.GetDirectoryName(game.Executable))
-                .Distinct(StringComparer.OrdinalIgnoreCase).Count() != gameCount) {
+        bool HasDuplicate(Func<GameProfile, string?> key) =>
+            state.Games.DistinctBy(key, StringComparer.OrdinalIgnoreCase).Count() != gameCount;
+        if (HasDuplicate(game => game.Id) || HasDuplicate(game => game.Directory)
+            || HasDuplicate(game => Path.GetDirectoryName(game.Executable))) {
             throw new InvalidDataException("Multiple game records use the same profile or game folder. " +
                 "Resolve the duplicate settings.");
         }
@@ -119,44 +96,48 @@ internal static class StateMigration {
         return state;
     }
 
+    private static int ReadVersion(JsonObject document, List<string> changes) {
+        JsonNode? version = document["SchemaVersion"];
+        if (version is JsonValue value) {
+            if (value.TryGetValue(out int number))
+                return number;
+            if (value.TryGetValue(out string? text) && int.TryParse(text, out number)) {
+                changes.Add("Repaired the storage format version.");
+                return number;
+            }
+        } else if (version == null && document["Paths"] is JsonObject && document["Games"] is JsonArray) {
+            changes.Add("Recovered the missing storage format version.");
+            return 2;
+        }
+
+        throw new InvalidDataException("Cannot identify this storage format. Restore a valid settings file " +
+            "or use a fresh setup.");
+    }
+
     private static void NormalizeGame(JsonObject game, CentralPaths paths, List<string> changes) {
-        EnsureArray(game, "Links", changes);
-        var links = (JsonArray)game["Links"]!;
+        JsonArray links = Ensure<JsonArray>(game, "Links", changes);
         string executable = Text(game, "Executable");
 
         if (!Path.IsPathFullyQualified(executable)) {
-            string[] folders = links.OfType<JsonObject>()
-                .Select(link => Text(link, "Path"))
-                .Where(Path.IsPathFullyQualified)
-                .Select(path => Path.GetDirectoryName(path)!)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
+            string[] folders = LinkFolders(links.OfType<JsonObject>(), "Path");
             string name = executable.Length > 0 ? executable : Text(game, "Name");
 
-            if (folders.Length == 1
-                && name.Length > 0
-                && Path.GetFileName(name) == name
-                && Path.GetExtension(name).Equals(".exe", StringComparison.OrdinalIgnoreCase)) {
-                executable = Path.Combine(folders[0], name);
-                game["Executable"] = executable;
-                changes.Add("Recovered a game's executable path from its recorded links.");
-            } else {
+            if (folders.Length != 1 || name.Length == 0 || Path.GetFileName(name) != name
+                || !Path.GetExtension(name).Equals(".exe", StringComparison.OrdinalIgnoreCase)) {
                 throw new InvalidDataException("Cannot recover a game's executable path. " +
                     "Restore its Executable field in ReShadeCentralized.json; existing files have been preserved.");
             }
+
+            executable = Path.Combine(folders[0], name);
+            Repair(game, "Executable", executable, changes, "Recovered a game's executable path from its recorded links.");
         }
 
         string savedProfile = Text(game, "Directory");
         string profile = savedProfile;
         if (profile.Length == 0) {
-            string[] candidates = links.OfType<JsonObject>()
+            string[] candidates = LinkFolders(links.OfType<JsonObject>()
                 .Where(link => Path.GetFileName(Text(link, "Path"))
-                    .Equals("ReShade.ini", StringComparison.OrdinalIgnoreCase))
-                .Select(link => Text(link, "Target"))
-                .Where(Path.IsPathFullyQualified)
-                .Select(target => Path.GetDirectoryName(target)!)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
+                    .Equals("ReShade.ini", StringComparison.OrdinalIgnoreCase)), "Target");
 
             if (candidates.Length > 1)
                 throw new InvalidDataException("A game has conflicting central configuration links.");
@@ -170,34 +151,27 @@ internal static class StateMigration {
             if (!Guid.TryParseExact(candidate, "N", out _))
                 throw new InvalidDataException("Cannot recover a game's profile ID from its directory.");
 
-            game["Id"] = id = candidate;
-            changes.Add("Recovered a game's ID from its profile folder.");
+            id = candidate;
+            Repair(game, "Id", id, changes, "Recovered a game's ID from its profile folder.");
         }
 
         LocalFiles.Contained(paths.Screenshots, id);
 
-        if (profile.Length == 0) {
-            profile = ProfilePaths.DirectoryFor(
-                new ManagerState { Paths = paths },
-                new GameProfile { Id = id, Executable = executable });
-        }
+        if (profile.Length == 0)
+            profile = ProfilePaths.DirectoryFor(paths, executable, id);
 
-        if (savedProfile != profile) {
-            game["Directory"] = profile;
-            changes.Add("Recovered a game's central profile path.");
-        }
+        if (savedProfile != profile)
+            Repair(game, "Directory", profile, changes, "Recovered a game's central profile path.");
 
-        LocalFiles.Contained(paths.Profiles, Path.GetRelativePath(paths.Profiles, profile));
+        LocalFiles.ContainedPath(paths.Profiles, profile);
         string displayName = Path.GetFileName(executable);
 
-        if (Text(game, "Name") != displayName) {
-            game["Name"] = displayName;
-            changes.Add("Updated the game label for " + displayName + ".");
-        }
+        if (Text(game, "Name") != displayName)
+            Repair(game, "Name", displayName, changes, "Updated the game label for " + displayName + ".");
 
         if (game["Architecture"] == null && File.Exists(executable)) {
-            game["Architecture"] = PortableExecutable.Architecture(executable).ToString();
-            changes.Add("Recovered the executable architecture for " + displayName + ".");
+            Repair(game, "Architecture", PortableExecutable.Architecture(executable).ToString(), changes,
+                "Recovered the executable architecture for " + displayName + ".");
         }
 
         GameProfile parsed = game.Deserialize<GameProfile>(ManagerState.Json)!;
@@ -205,9 +179,7 @@ internal static class StateMigration {
         if (game["Api"] == null
             || game["Build"] == null
             || game["Architecture"] == null
-            || !Enum.IsDefined(parsed.Api)
-            || !Enum.IsDefined(parsed.Build)
-            || !Enum.IsDefined(parsed.Architecture)) {
+            || !parsed.HasDefinedRenderSettings()) {
             throw new InvalidDataException("Restore the graphics API, build and architecture settings for " +
                 displayName + ".");
         }
@@ -225,8 +197,8 @@ internal static class StateMigration {
             string target = Text(recorded, "Target");
             if (target.Length == 0
                 && expected.SingleOrDefault(link => LocalFiles.Same(link.Path, path)) is { } known) {
-                recorded["Target"] = target = known.Target;
-                changes.Add("Recovered the managed target for " + path + ".");
+                target = known.Target;
+                Repair(recorded, "Target", target, changes, "Recovered the managed target for " + path + ".");
             }
 
             if (!Path.IsPathFullyQualified(target))
@@ -241,37 +213,43 @@ internal static class StateMigration {
         }
     }
 
+    private static string[] LinkFolders(IEnumerable<JsonObject> links, string key) => links
+        .Select(link => Text(link, key))
+        .Where(Path.IsPathFullyQualified)
+        .Select(path => Path.GetDirectoryName(path)!)
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToArray();
+
     private static bool HasMatchingLink(OwnedLink link) {
         try {
             LocalFiles.CheckParents(link.Path);
             return GameFiles.IsOwnedLink(link);
-        } catch (Exception error) when (error is IOException or UnauthorizedAccessException
-            or ArgumentException or NotSupportedException or System.Security.SecurityException) {
+        } catch (Exception error) when (LocalFiles.IsPathError(error)) {
             return false;
         }
     }
 
-    private static string Text(JsonObject document, string key) {
-        if (document[key] == null)
-            return "";
+    private static string Text(JsonObject document, string key) => document[key] switch {
+        null => "",
+        JsonValue value when value.TryGetValue(out string? text) => text ?? "",
+        _ => throw new InvalidDataException("Storage setting " + key + " must be text.")
+    };
 
-        return document[key] is JsonValue value && value.TryGetValue<string>(out string? text) ? text ?? "" :
-            throw new InvalidDataException("Storage setting " + key + " must be text.");
+    private static T Ensure<T>(JsonObject document, string key, List<string> changes) where T : JsonNode {
+        if (document[key] is T typed)
+            return typed;
+
+        bool collection = typeof(T) == typeof(JsonArray);
+        if (document[key] != null)
+            throw new InvalidDataException($"Storage setting {key} must be {(collection ? "a list" : "an object")}.");
+
+        JsonNode restored = collection ? new JsonArray() : new JsonObject();
+        Repair(document, key, restored, changes, $"Restored the missing {key} {(collection ? "collection" : "settings")}.");
+        return (T)restored;
     }
 
-    private static void EnsureArray(JsonObject document, string key, List<string> changes) {
-        if (document[key] == null) {
-            document[key] = new JsonArray();
-            changes.Add("Restored the missing " + key + " collection.");
-        } else if (document[key] is not JsonArray)
-            throw new InvalidDataException("Storage setting " + key + " must be a list.");
-    }
-
-    private static void EnsureObject(JsonObject document, string key, List<string> changes) {
-        if (document[key] == null) {
-            document[key] = new JsonObject();
-            changes.Add("Restored the missing " + key + " settings.");
-        } else if (document[key] is not JsonObject)
-            throw new InvalidDataException("Storage setting " + key + " must be an object.");
+    private static void Repair(JsonObject document, string key, JsonNode value, List<string> changes, string message) {
+        document[key] = value;
+        changes.Add(message);
     }
 }

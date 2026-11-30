@@ -27,21 +27,19 @@ public sealed class ManagerState {
         }
     };
 
-    public ManagerState Clone() => new() {
-        SchemaVersion = SchemaVersion,
-        Paths = new() { Root = Paths.Root },
-        RuntimeVersions = new(RuntimeVersions),
-        RuntimeHashes = new(RuntimeHashes, StringComparer.OrdinalIgnoreCase),
-        Games = Games.Select(game => game.Clone()).ToList(),
-        Packages = Packages.Select(package => package.Clone()).ToList(),
-        SelectedPackages = [.. SelectedPackages],
-        VulkanBuild = VulkanBuild,
-        VulkanManaged = VulkanManaged,
-        VulkanLayerDirectory = VulkanLayerDirectory,
-        VulkanLayerFiles = new(VulkanLayerFiles, StringComparer.OrdinalIgnoreCase),
-        OwnedVulkanRegistrations = [.. OwnedVulkanRegistrations],
-        OwnedVulkanApps = [.. OwnedVulkanApps]
-    };
+    public ManagerState Clone() {
+        var clone = (ManagerState)MemberwiseClone();
+        clone.Paths = new() { Root = Paths.Root };
+        clone.RuntimeVersions = new(RuntimeVersions);
+        clone.RuntimeHashes = new(RuntimeHashes, StringComparer.OrdinalIgnoreCase);
+        clone.Games = Games.Select(game => game.Clone()).ToList();
+        clone.Packages = Packages.Select(package => package.Clone()).ToList();
+        clone.SelectedPackages = [.. SelectedPackages];
+        clone.VulkanLayerFiles = new(VulkanLayerFiles, StringComparer.OrdinalIgnoreCase);
+        clone.OwnedVulkanRegistrations = [.. OwnedVulkanRegistrations];
+        clone.OwnedVulkanApps = [.. OwnedVulkanApps];
+        return clone;
+    }
 }
 
 public sealed class CentralPaths {

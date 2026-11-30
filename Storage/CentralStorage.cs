@@ -24,8 +24,7 @@ public sealed class CentralStorage(StateStore store, ILayerRegistry registry) : 
     }
 
     internal FileTransaction BeginTransaction(string description) {
-        // The lease excludes other app operations. Scan again if the previous transaction could not close.
-        bool needsRecovery = previousTransaction == null || !previousTransaction.IsComplete;
+        bool needsRecovery = previousTransaction?.IsComplete != true;
         previousTransaction = null;
         if (needsRecovery)
             RecoverPending();
@@ -56,11 +55,10 @@ public sealed class CentralStorage(StateStore store, ILayerRegistry registry) : 
         try {
             State = null;
             cancellationToken.ThrowIfCancellationRequested();
-            Store.ReadSelection();
-            if (!Store.IsSelected)
+            if (!Store.ReadSelection())
                 return;
 
-            using StorageLease lease = StorageLease.Acquire(Store.DirectoryPath);
+            using SafeFileHandle lease = StorageLease.Acquire(Store.DirectoryPath);
             State = LoadStorage(cancellationToken);
             if (State == null && Store.PointerPath != null) {
                 throw new InvalidDataException("Saved central storage has no registration state: " +
@@ -95,16 +93,15 @@ public sealed class CentralStorage(StateStore store, ILayerRegistry registry) : 
         transaction.Commit();
         Store.AcceptSavedState(savedHash);
         ReportWarning("Original storage settings were backed up before migration: " + backup);
-        foreach (string repair in repairs) {
+        foreach (string repair in repairs)
             ReportWarning(repair);
-        }
 
         return state;
     }
 
     internal Task RunAsync(Func<Task> operation, CancellationToken cancellationToken) =>
         RunWithGateAsync(async () => {
-            using StorageLease lease = StorageLease.Acquire(Store.DirectoryPath);
+            using SafeFileHandle lease = StorageLease.Acquire(Store.DirectoryPath);
             try {
                 await operation();
             } finally {
@@ -134,6 +131,21 @@ public sealed class CentralStorage(StateStore store, ILayerRegistry registry) : 
             },
             cancellationToken);
 
+    internal Task ChangeSyncAsync(string description, Action<ManagerState, FileTransaction> action,
+        CancellationToken cancellationToken) => ChangeAsync(description, (state, transaction) => {
+            action(state, transaction);
+            return Task.CompletedTask;
+        }, cancellationToken);
+
+    internal async Task<TResult> ChangeSyncAsync<TResult>(string description,
+        Func<ManagerState, FileTransaction, TResult> action, CancellationToken cancellationToken) {
+        TResult result = default!;
+        await ChangeSyncAsync(description, (state, transaction) => {
+            result = action(state, transaction);
+        }, cancellationToken);
+        return result;
+    }
+
     public Task InitializeAsync(string root, CancellationToken cancellationToken) =>
         RunWithGateAsync(() => {
             if (State != null) {
@@ -144,7 +156,7 @@ public sealed class CentralStorage(StateStore store, ILayerRegistry registry) : 
             string? previousDirectory = Store.IsSelected ? Store.DirectoryPath : null;
             try {
                 Store.SelectDirectory(root);
-                using StorageLease lease = StorageLease.Acquire(Store.DirectoryPath);
+                using SafeFileHandle lease = StorageLease.Acquire(Store.DirectoryPath);
                 ManagerState? existing = LoadStorage(cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 if (existing != null)
@@ -153,11 +165,8 @@ public sealed class CentralStorage(StateStore store, ILayerRegistry registry) : 
                     CheckNewStorage();
                     using FileTransaction transaction = CreateTransaction("Initialize central storage");
                     var updatedState = new ManagerState { Paths = CentralPaths.At(root) };
-                    foreach (string path in updatedState.Paths.Directories()) {
-                        LocalFiles.CheckParents(Path.Combine(path, "check"));
-                        Directory.CreateDirectory(path);
-                    }
-
+                    foreach (string path in updatedState.Paths.Directories())
+                        LocalFiles.CreateDirectory(path);
                     Commit(updatedState, transaction, cancellationToken);
                 }
             } catch {
@@ -181,10 +190,9 @@ public sealed class CentralStorage(StateStore store, ILayerRegistry registry) : 
         var allowed = paths.Directories().Append(paths.ShaderRoot).Append(Store.Recovery).Append(Store.Staging)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         string lockPath = Path.Combine(root, StorageLease.FileName);
-        var pending = new Stack<string>();
-        pending.Push(root);
+        var pending = new Stack<string>([root]);
         while (pending.TryPop(out string? directory)) {
-            LocalFiles.CheckParents(Path.Combine(directory, "check"));
+            LocalFiles.CheckDirectory(directory);
             foreach (string entry in Directory.EnumerateFileSystemEntries(directory)) {
                 if (StringComparer.OrdinalIgnoreCase.Equals(entry, lockPath))
                     continue;
@@ -200,26 +208,24 @@ public sealed class CentralStorage(StateStore store, ILayerRegistry registry) : 
     public void Dispose() => operationGate.Dispose();
 }
 
-internal sealed class StorageLease(SafeFileHandle handle) : IDisposable {
+internal static class StorageLease {
     internal const string FileName = ".ReShadeCentralized.lock";
 
-    internal static StorageLease Acquire(string root) {
+    internal static SafeFileHandle Acquire(string root) {
         root = Path.GetFullPath(root);
         string path = Path.Combine(root, FileName);
-        LocalFiles.CheckParents(Path.Combine(root, "check"));
-        Directory.CreateDirectory(root);
+        LocalFiles.CreateDirectory(root);
         LocalFiles.CheckParents(path);
 
-        SafeFileHandle handle = OpenLockFile(path, 0x80000000, 0, 0, 4, 0x00200000, 0);
+        SafeFileHandle handle = LocalFiles.CreateFileW(
+            path, 0x80000000, FileShare.None, 0, FileMode.OpenOrCreate, 0x00200000, 0);
         if (handle.IsInvalid) {
             int code = Marshal.GetLastWin32Error();
             handle.Dispose();
-            if (code is 32 or 33) {
-                throw new IOException("Central storage is in use by another app instance: " + root,
-                    new Win32Exception(code));
-            }
-
-            throw new IOException("Cannot lock central storage: " + root, new Win32Exception(code));
+            string message = code is 32 or 33
+                ? "Central storage is in use by another app instance: "
+                : "Cannot lock central storage: ";
+            throw new IOException(message + root, new Win32Exception(code));
         }
 
         try {
@@ -230,24 +236,12 @@ internal sealed class StorageLease(SafeFileHandle handle) : IDisposable {
 
             LocalFiles.EnsureSingleLink(handle);
 
-            return new StorageLease(handle);
+            return handle;
         } catch {
             handle.Dispose();
             throw;
         }
     }
-
-    public void Dispose() => handle.Dispose();
-
-    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-    private static extern SafeFileHandle OpenLockFile(
-        string path,
-        uint access,
-        uint share,
-        nint security,
-        uint disposition,
-        uint flags,
-        nint template);
 }
 
 internal sealed class StagingDirectory : IDisposable {
@@ -261,11 +255,11 @@ internal sealed class StagingDirectory : IDisposable {
         marker = System.IO.Path.Combine(Path, ".reshade-centralized-" + Guid.NewGuid().ToString("N"));
 
         try {
-            LocalFiles.CheckParents(System.IO.Path.Combine(Path, "check"));
-            if (Directory.Exists(Path) || LocalFiles.Exists(Path))
+            LocalFiles.CheckDirectory(Path);
+            if (LocalFiles.Occupied(Path))
                 throw new IOException("The temporary folder already exists.");
             Directory.CreateDirectory(Path);
-            LocalFiles.CheckParents(System.IO.Path.Combine(Path, "check"));
+            LocalFiles.CheckDirectory(Path);
             using FileStream ownership = new(marker, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         } catch (IOException error) {
             throw new IOException($"Cannot prepare the download folder {store.Staging}. " +
@@ -275,7 +269,7 @@ internal sealed class StagingDirectory : IDisposable {
 
     public void Dispose() {
         try {
-            LocalFiles.CheckParents(System.IO.Path.Combine(Path, "check"));
+            LocalFiles.CheckDirectory(Path);
             if (!Directory.Exists(Path))
                 return;
             if (LocalFiles.Link(marker) != null || !File.Exists(marker))

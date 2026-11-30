@@ -11,30 +11,63 @@ public static class LocalFiles {
     private static readonly SearchValues<char> InvalidFileNameCharacters =
         SearchValues.Create(Path.GetInvalidFileNameChars());
 
-    public static string HashText(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    internal static extern SafeFileHandle CreateFileW(
+        string path, uint access, FileShare share, nint security, FileMode disposition, uint flags, nint template);
+
+    public static string HashText(string text) => HashBytes(Encoding.UTF8.GetBytes(text));
+
+    internal static string HashBytes(ReadOnlySpan<byte> bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 
     public static string Hash(string path) => Hash(path, CancellationToken.None);
 
     public static string Hash(string path, CancellationToken cancellationToken) {
         using FileStream stream = File.OpenRead(path);
+        string hash = HashChunks(stream, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        return hash;
+    }
+
+    internal static string HashChunks(Stream input, CancellationToken cancellationToken, Stream? output = null) {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] buffer = new byte[128 * 1024];
         int count;
-        while ((count = stream.Read(buffer, 0, buffer.Length)) != 0) {
+        while ((count = input.Read(buffer, 0, buffer.Length)) != 0) {
             cancellationToken.ThrowIfCancellationRequested();
+            output?.Write(buffer, 0, count);
             hash.AppendData(buffer, 0, count);
         }
-        cancellationToken.ThrowIfCancellationRequested();
+
         return Convert.ToHexString(hash.GetHashAndReset());
     }
     public static string? Link(string path) => new FileInfo(path).LinkTarget;
 
     public static bool Exists(string path) => File.Exists(path) || Link(path) != null;
 
+    internal static bool Occupied(string path) => Directory.Exists(path) || Exists(path);
+
+    internal static byte[] ReadLimitedBytes(FileStream stream, int maximumBytes, string sizeError) {
+        long length = stream.Length;
+        if (length > maximumBytes)
+            throw new InvalidDataException(sizeError);
+
+        byte[] bytes = new byte[(int)length];
+        stream.ReadExactly(bytes);
+        return bytes;
+    }
+
     public static bool Same(string firstPath, string secondPath) =>
         StringComparer.OrdinalIgnoreCase.Equals(NormalizePath(firstPath), NormalizePath(secondPath));
 
     internal static string NormalizePath(string path) => Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
+
+    internal static bool IsBelow(string path, string directory) {
+        ReadOnlySpan<char> prefix = directory.AsSpan().TrimEnd(Path.DirectorySeparatorChar);
+        return path.Length > prefix.Length && path[prefix.Length] == Path.DirectorySeparatorChar
+            && path.AsSpan().StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static string ContainedPath(string root, string path) => Contained(root, Path.GetRelativePath(root, path));
 
     public static string Contained(string root, string relative) {
         if (Path.IsPathRooted(relative))
@@ -62,29 +95,44 @@ public static class LocalFiles {
         }
 
         string path = Path.GetFullPath(Path.Combine(root, relative));
-        string prefix = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+        if (!IsBelow(path, Path.GetFullPath(root)))
             throw new InvalidDataException("Path escapes its destination.");
 
         return path;
     }
 
     public static void CheckParents(string path) {
-        for (DirectoryInfo? parent = Directory.GetParent(Path.GetFullPath(path));
-            parent != null;
-            parent = parent.Parent) {
-            FileAttributes attributes;
-            try {
-                attributes = File.GetAttributes(parent.FullName);
-            } catch (FileNotFoundException) {
-                continue;
-            } catch (DirectoryNotFoundException) {
-                continue;
-            }
-
-            if ((attributes & FileAttributes.ReparsePoint) != 0)
+        for (DirectoryInfo? parent = Directory.GetParent(Path.GetFullPath(path)); parent != null; parent = parent.Parent) {
+            if (AttributesIfPresent(parent.FullName) is { } attributes && attributes.HasFlag(FileAttributes.ReparsePoint))
                 throw new IOException("A destination parent is a reparse point: " + parent.FullName);
         }
+    }
+
+    internal static FileAttributes? AttributesIfPresent(string path) {
+        try {
+            return File.GetAttributes(path);
+        } catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) {
+            return null;
+        }
+    }
+
+    internal static bool RequireRegularFileIfPresent(string path, string errorMessage) {
+        CheckParents(path);
+        if (AttributesIfPresent(path) is not { } attributes)
+            return false;
+        if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+            throw new IOException(errorMessage);
+        return true;
+    }
+
+    internal static bool IsPathError(Exception error) => error is IOException or UnauthorizedAccessException
+        or ArgumentException or NotSupportedException or System.Security.SecurityException;
+
+    internal static void CheckDirectory(string path) => CheckParents(Path.Combine(path, "check"));
+
+    internal static void CreateDirectory(string path) {
+        CheckDirectory(path);
+        Directory.CreateDirectory(path);
     }
 
     internal static void EnsureSingleLink(SafeFileHandle handle) {
@@ -125,8 +173,6 @@ public static class LocalFiles {
     }
 
     internal static void MoveWithRetry(string source, string target, bool overwrite) {
-        // Virus scanners can briefly hold newly downloaded files and frequently written
-        // journals. Bounded retries also leave genuinely locked game DLLs recoverable.
         for (int attempt = 0; ; attempt++) {
             try {
                 File.Move(source, target, overwrite);

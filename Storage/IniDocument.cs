@@ -2,7 +2,6 @@ using System.Text;
 
 namespace ReShadeCentralized;
 
-// Keep comments and unknown keys. ReShade uses doubled commas inside list elements.
 public sealed class IniDocument {
     private readonly List<string> lines;
 
@@ -62,6 +61,7 @@ public sealed class IniDocument {
         if (value.Contains('\n') || value.Contains('\r'))
             throw new ArgumentException("INI values must fit one line.");
 
+        string assignment = key + "=" + value;
         string current = "";
         int end = section.Length == 0 ? 0 : -1;
         var matches = new List<int>();
@@ -81,20 +81,16 @@ public sealed class IniDocument {
                 matches.Add(i);
         }
 
-        if (matches.Count > 0) {
-            lines[matches[0]] = key + "=" + value;
-            foreach (int index in matches.Skip(1).Reverse()) {
-                lines.RemoveAt(index);
-            }
-
+        if (matches.Count != 0) {
+            lines[matches[0]] = assignment;
+            for (int i = matches.Count - 1; i > 0; i--)
+                lines.RemoveAt(matches[i]);
             return;
         }
 
-        if (end < 0) {
+        if (end < 0)
             lines.Add("[" + section + "]");
-            lines.Add(key + "=" + value);
-        } else
-            lines.Insert(end, key + "=" + value);
+        lines.Insert(end < 0 ? lines.Count : end, assignment);
     }
 
     public void SetDefault(string section, string key, string value) {

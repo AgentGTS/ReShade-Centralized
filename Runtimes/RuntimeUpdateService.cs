@@ -109,24 +109,22 @@ public sealed class RuntimeUpdateService : IDisposable {
 
     private static DateTimeOffset RetryAfter(HttpResponseMessage response) {
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        DateTimeOffset next = now;
-        RetryConditionHeaderValue? retry = response.Headers.RetryAfter;
-        if (retry?.Date is DateTimeOffset date && date > next)
-            next = date;
-        if (retry?.Delta is TimeSpan delay && delay > TimeSpan.Zero) {
-            DateTimeOffset requested = delay > DateTimeOffset.MaxValue - now
-                ? DateTimeOffset.MaxValue : now.Add(delay);
-            if (requested > next)
-                next = requested;
-        }
+        DateTimeOffset next = response.Headers.RetryAfter switch {
+            { Date: { } date } when date > now => date,
+            { Delta: { } delay } when delay > DateTimeOffset.MaxValue - now => DateTimeOffset.MaxValue,
+            { Delta: { } delay } when delay > TimeSpan.Zero => now.Add(delay),
+            _ => now
+        };
+
         if (response.Headers.TryGetValues("X-RateLimit-Reset", out var values)) {
             foreach (string value in values) {
-                if (long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out long seconds)
-                    && seconds >= 0 && seconds <= MaximumResetTimestamp) {
-                    DateTimeOffset reset = DateTimeOffset.FromUnixTimeSeconds(seconds);
-                    if (reset > next)
-                        next = reset;
-                }
+                if (!long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out long seconds)
+                    || seconds < 0 || seconds > MaximumResetTimestamp)
+                    continue;
+
+                DateTimeOffset reset = DateTimeOffset.FromUnixTimeSeconds(seconds);
+                if (reset > next)
+                    next = reset;
             }
         }
 

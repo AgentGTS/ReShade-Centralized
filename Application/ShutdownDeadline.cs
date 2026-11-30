@@ -15,7 +15,6 @@ internal sealed class ShutdownDeadline(int exitCode = 2) : IDisposable {
             if (timer != null)
                 ProcessTermination.Exit(exitCode);
 
-            // A UI timer could never fire if the window thread stalls during shutdown.
             timer = new System.Threading.Timer(_ => {
                 lock (gate) {
                     if (!disposed)
@@ -42,8 +41,6 @@ internal static class ProcessTermination {
     private static extern bool TerminateProcess(IntPtr process, uint exitCode);
 
     internal static void Exit(int exitCode) {
-        // The pseudo-handle always identifies this process; this path cannot target another application.
-        // Bypass managed shutdown callbacks, which may themselves be the cause of a fatal shutdown stall.
         TerminateProcess(GetCurrentProcess(), unchecked((uint)exitCode));
         Environment.FailFast("Windows could not terminate ReShade Centralized after an exit request.");
     }

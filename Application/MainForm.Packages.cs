@@ -24,17 +24,13 @@ public sealed partial class MainForm {
         packageList.Margin = Padding.Empty;
         layout.Controls.Add(packageList, 0, 1);
 
-        FlowLayoutPanel commands = CreateCommandBar();
+        applySelectionButton = CreateActionButton("Apply selection", ApplyPackagesAsync, primary: true);
+        FlowLayoutPanel commands = DialogLayout.CommandBar(applySelectionButton,
+            CreateActionButton("Refresh catalog", OnRefreshCatalogAsync),
+            CreateActionButton("Purge shader folder...", OnPurgeShaderFolderAsync,
+                isAvailable: () => storage.State != null));
         commands.WrapContents = true;
         commands.Margin = new Padding(0, 12, 0, 0);
-        applySelectionButton = CreateActionButton(
-            "Apply selection",
-            ApplyPackagesAsync,
-            primary: true);
-        commands.Controls.Add(applySelectionButton);
-        commands.Controls.Add(CreateActionButton("Refresh catalog", OnRefreshCatalogAsync));
-        commands.Controls.Add(CreateActionButton("Purge shader folder...", OnPurgeShaderFolderAsync,
-            isAvailable: () => storage.State != null));
         layout.Controls.Add(commands, 0, 2);
 
         packageSearchBox.TextChanged += (_, _) => BindPackageRows();
@@ -61,15 +57,9 @@ public sealed partial class MainForm {
             && ReferenceEquals(previous.Catalog, availableCatalog))
             return previous.Rows;
 
-        IReadOnlyList<ShaderPackage> packages = availableCatalog;
-        if (state is { Packages.Count: > 0 }) {
-            var catalogIds = availableCatalog.Select(package => package.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            ShaderPackage[] local = state.Packages.Where(installed => !catalogIds.Contains(installed.Id))
-                .Select(ShaderLibrary.PackageDescriptor).ToArray();
-            if (local.Length > 0)
-                packages = [.. availableCatalog, .. local];
-        }
-
+        ShaderPackage[] local = state is { Packages.Count: > 0 }
+            ? ShaderLibrary.LocalPackages(availableCatalog, state.Packages).ToArray() : [];
+        IReadOnlyList<ShaderPackage> packages = local.Length == 0 ? availableCatalog : [.. availableCatalog, .. local];
         packageRows = (state, availableCatalog, packages);
         return packages;
     }
@@ -119,16 +109,12 @@ public sealed partial class MainForm {
         List<ShaderPackage> currentCatalog = catalog;
         ShaderSelectionPlan plan = shaders.CreateShaderSelectionPlan(selectedPackageIds, currentCatalog);
 
-        if (plan.Removals.Count > 0 && MessageBox.Show(
-            this,
+        if (plan.Removals.Count > 0 && !ConfirmWarning(
             "Remove these shader packages and all files inside their central shader and texture folders, " +
             "including custom or modified files?\n\n" +
             string.Join("\n", plan.Removals.Select(package => package.Name)) +
             "\n\nClose affected games first. Presets and game-local shaders will be kept.",
-            "Remove shader packages",
-            MessageBoxButtons.YesNo,
-            MessageBoxIcon.Warning,
-            MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            "Remove shader packages"))
             return;
 
         await RunOperationAsync("Applying shader selection", async cancellationToken => {
@@ -169,16 +155,11 @@ public sealed partial class MainForm {
 
     private async Task OnPurgeShaderFolderAsync() {
         string root = storage.RequireState().Paths.ShaderRoot;
-        DialogResult answer = MessageBox.Show(
-            this,
+        if (!ConfirmWarning(
             "Delete all central shaders and textures, including custom and unmanaged files?\n\n" + root +
             "\n\nPresets, profiles and game-local shaders will be kept. Close affected games first. " +
             "After purging, choose Apply selection to reinstall selected packages still in the catalog.",
-            "Purge shader folder",
-            MessageBoxButtons.YesNo,
-            MessageBoxIcon.Warning,
-            MessageBoxDefaultButton.Button2);
-        if (answer != DialogResult.Yes)
+            "Purge shader folder"))
             return;
 
         packageList.EndEdit();
