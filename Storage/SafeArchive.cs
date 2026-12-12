@@ -1,3 +1,4 @@
+using System.IO.MemoryMappedFiles;
 using System.IO.Compression;
 
 namespace ReShadeCentralized;
@@ -69,8 +70,11 @@ public static class SafeArchive {
             if (!block.AsSpan().StartsWith("PK\u0003\u0004"u8) || block.AsSpan(4, 26).IndexOfAnyExcept((byte)0) == -1)
                 continue;
 
-            using var payload = new PayloadStream(input, input.Position - block.Length);
-            payload.Position = 0;
+            // ZIP offsets are relative to the payload, not the installer executable.
+            long start = input.Position - block.Length;
+            using var mapping = MemoryMappedFile.CreateFromFile(input, null, 0, MemoryMappedFileAccess.Read,
+                HandleInheritability.None, leaveOpen: true);
+            using var payload = mapping.CreateViewStream(start, input.Length - start, MemoryMappedFileAccess.Read);
             using var zip = new ZipArchive(payload, ZipArchiveMode.Read);
             if (zip.Entries.Count > MaximumEntries)
                 throw new InvalidDataException("Installer archive contains too many entries.");
@@ -85,9 +89,8 @@ public static class SafeArchive {
                 entries.Add(matches[0]);
             }
 
-            LocalFiles.CreateDirectory(destination);
             ExtractEntries(entries.Select(entry => (entry, Path.Combine(destination, entry.FullName))),
-                MaximumInstallerEntryBytes * entries.Count, cancellationToken, createParents: false);
+                MaximumInstallerEntryBytes * entries.Count, cancellationToken);
             return;
         }
 
@@ -95,19 +98,17 @@ public static class SafeArchive {
     }
 
     private static void ExtractEntries(IEnumerable<(ZipArchiveEntry Entry, string Target)> entries,
-        long maximumBytes, CancellationToken cancellationToken, bool createParents = true) {
+        long maximumBytes, CancellationToken cancellationToken) {
         byte[] buffer = new byte[81920];
         long expanded = 0;
         foreach ((ZipArchiveEntry entry, string target) in entries) {
             cancellationToken.ThrowIfCancellationRequested();
-            if (createParents) {
-                if (entry.Name.Length == 0) {
-                    LocalFiles.CreateDirectory(target);
-                    continue;
-                }
-                LocalFiles.CheckParents(target);
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            if (entry.Name.Length == 0) {
+                LocalFiles.CreateDirectory(target);
+                continue;
             }
+
+            LocalFiles.CreateDirectory(Path.GetDirectoryName(target)!);
             CopyEntry(entry, target, buffer, maximumBytes, ref expanded, cancellationToken);
         }
     }
@@ -130,36 +131,5 @@ public static class SafeArchive {
 
         if (actual != entry.Length)
             throw new InvalidDataException("Archive entry does not match its declared size.");
-    }
-
-    private sealed class PayloadStream(FileStream input, long start) : Stream {
-        public override bool CanRead => true;
-        public override bool CanSeek => true;
-        public override bool CanWrite => false;
-        public override long Length => input.Length - start;
-        public override long Position {
-            get => input.Position - start;
-            set {
-                if (value < 0 || value > Length)
-                    throw new IOException("Invalid installer archive position.");
-                input.Position = start + value;
-            }
-        }
-
-        public override int Read(byte[] buffer, int offset, int count) => input.Read(buffer, offset, count);
-        public override long Seek(long offset, SeekOrigin origin) {
-            long basis = origin switch {
-                SeekOrigin.Begin => 0,
-                SeekOrigin.Current => Position,
-                SeekOrigin.End => Length,
-                _ => throw new ArgumentOutOfRangeException(nameof(origin))
-            };
-            Position = checked(basis + offset);
-            return Position;
-        }
-
-        public override void Flush() { }
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }

@@ -1,17 +1,7 @@
 namespace ReShadeCentralized;
 
-internal sealed record VulkanGameEntry {
-    public string Executable { get; }
-    public bool IsManaged { get; }
-    private readonly string displayText;
-
-    public VulkanGameEntry(string executable, bool isManaged) {
-        Executable = executable;
-        IsManaged = isManaged;
-        displayText = isManaged ? $"{executable} (Managed)" : executable;
-    }
-
-    public override string ToString() => displayText;
+internal sealed record VulkanGameEntry(string Executable, bool IsManaged) {
+    public override string ToString() => IsManaged ? $"{Executable} (Managed)" : Executable;
 }
 
 internal sealed class VulkanGamesList : ListBox {

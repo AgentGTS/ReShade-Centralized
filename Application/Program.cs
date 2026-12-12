@@ -19,6 +19,6 @@ internal static class Program {
             return;
         }
 
-        Application.Run(new MainForm(AppContext.BaseDirectory));
+        Application.Run(new MainForm(AppContext.BaseDirectory, new WindowsLayerRegistry()));
     }
 }

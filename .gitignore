@@ -9,7 +9,6 @@
 *.sln.docstates
 *.log
 
-.validation/
 /release/
 
 Backups/

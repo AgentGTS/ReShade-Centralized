@@ -46,6 +46,7 @@ public sealed partial class MainForm {
         AccessibleName = "Warning"
     };
 
+    private RuntimeBuild? lastVulkanBuild;
     private bool refreshingVulkanStatus;
     private VulkanInspection? latestVulkanInspection;
     private string? lastVulkanInspectionError;
@@ -120,18 +121,17 @@ public sealed partial class MainForm {
     }
 
     private bool CanRefreshVulkanStatus() =>
-        tabs.SelectedIndex == SettingsTabIndex && operationCancellation == null && !storageControlsLocked
-        && !storageLoadFailed && !IsClosing;
+        tabs.SelectedIndex == SettingsTabIndex && operationCancellation == null && storageReady
+        && !IsClosing;
 
     private async Task RefreshVulkanStatusAsync() {
-        ViewPresentation? current = presentation;
-        if (refreshingVulkanStatus || !CanRefreshVulkanStatus() || current?.State == null)
+        if (refreshingVulkanStatus || !CanRefreshVulkanStatus() || storage.State is not { } state)
             return;
 
         refreshingVulkanStatus = true;
         try {
-            VulkanInspection inspection = await Task.Run(() => vulkan.Inspect(current.State));
-            if (ReferenceEquals(presentation, current) && CanRefreshVulkanStatus())
+            VulkanInspection inspection = await Task.Run(() => vulkan.Inspect(state));
+            if (ReferenceEquals(storage.State, state) && CanRefreshVulkanStatus())
                 RefreshVulkanStatus(inspection);
         } catch (Exception error) {
             if (CanRefreshVulkanStatus())
@@ -233,10 +233,7 @@ public sealed partial class MainForm {
         await ShowGameDialogAsync("Adopting Vulkan game", game);
     }
 
-    private static string GetInstalledRuntimeVersion(ManagerState? state, RuntimeBuild build) {
-        if (state == null)
-            return RuntimeNotInstalled;
-
+    private static string GetInstalledRuntimeVersion(ManagerState state, RuntimeBuild build) {
         string directory = state.Paths.Binaries(build);
         string x86 = Path.Combine(directory, "ReShade32.dll");
         string x64 = Path.Combine(directory, "ReShade64.dll");
@@ -258,100 +255,56 @@ public sealed partial class MainForm {
     }
 
     private const string RuntimeNotInstalled = "Not installed";
-    private readonly RuntimeUpdateService runtimeUpdateService = new();
+    private Dictionary<RuntimeBuild, string> installedVersions = [];
     private readonly ToolTip runtimeUpdateToolTip = new();
     private readonly RefreshButton runtimeUpdateButton = new() {
         AccessibleName = "Check for ReShade updates",
-        AccessibleDescription = "Check the official GitHub repository for a newer stable ReShade version."
-    };
-
-    private readonly FlowLayoutPanel runtimeUpdateNotice = new() {
-        AutoSize = true,
-        AutoSizeMode = AutoSizeMode.GrowAndShrink,
-        Anchor = AnchorStyles.Left,
-        WrapContents = false,
-        Margin = Padding.Empty,
-        Visible = false
-    };
-
-    private readonly ApiCheckIcon runtimeUpdateIcon = new() {
-        State = ApiCheckState.Detected,
-        ForeColor = DarkTheme.Accent,
-        Margin = new Padding(0, 3, 6, 0),
-        AccessibleName = "ReShade update information",
-        AccessibleDescription = "An updated ReShade runtime is available."
+        AccessibleDescription = "Check reshade.me for available ReShade installers."
     };
 
     private readonly LinkLabel runtimeUpdateLabel = new() {
         AutoSize = true,
+        Anchor = AnchorStyles.Left,
+        Visible = false,
         LinkColor = DarkTheme.Accent,
         ActiveLinkColor = DarkTheme.Accent,
         VisitedLinkColor = DarkTheme.Accent,
         DisabledLinkColor = DarkTheme.Muted,
         LinkBehavior = LinkBehavior.HoverUnderline,
         ForeColor = DarkTheme.Muted,
-        Margin = Padding.Empty,
+        Margin = new Padding(0, 0, 12, 0),
         AccessibleName = "ReShade update status"
     };
 
     private CancellationTokenSource? runtimeUpdateCancellation;
     private Version? latestRuntimeVersion;
-    private RuntimeUpdateState runtimeUpdateState;
-
-    private enum RuntimeUpdateState {
-        NotChecked,
-        Verified,
-        Unavailable
-    }
+    private bool checkedForUpdates;
 
     private void BuildRuntimeUpdateNotice(TableLayoutPanel footer) {
-        runtimeUpdateNotice.Controls.Add(runtimeUpdateIcon);
-        runtimeUpdateNotice.Controls.Add(runtimeUpdateLabel);
-        runtimeUpdateNotice.Controls.Add(new Label {
-            AutoSize = true,
-            Text = "|",
-            Margin = new Padding(3, 0, 0, 0)
-        });
-        footer.Controls.Add(runtimeUpdateNotice, 1, 0);
+        footer.Controls.Add(runtimeUpdateLabel, 1, 0);
         runtimeUpdateLabel.LinkClicked += (_, _) => {
-            if (runtimeUpdateLabel.Links.Count > 0 && operationCancellation == null
-                && !storageControlsLocked && !closeAfterOperation)
+            if (operationCancellation == null && storageReady && !IsClosing)
                 tabs.SelectedIndex = SettingsTabIndex;
         };
         runtimeUpdateButton.Click += async (_, _) => await CheckRuntimeUpdatesAsync();
         runtimeUpdateToolTip.SetToolTip(runtimeUpdateButton, "Check for ReShade updates");
-        runtimeUpdateLabel.MouseEnter += (_, _) => {
-            if (runtimeUpdateLabel.Links.Count > 0)
-                runtimeUpdateLabel.BackColor = DarkTheme.Hover;
-        };
-        runtimeUpdateLabel.MouseLeave += (_, _) => runtimeUpdateLabel.BackColor = Color.Transparent;
-        FormClosing += (_, _) => runtimeUpdateCancellation?.Cancel();
     }
 
     private async Task CheckRuntimeUpdatesAsync() {
-        if (runtimeUpdateCancellation != null || IsClosing)
+        if (runtimeUpdateCancellation != null || !storageReady || IsClosing)
             return;
-
-        if (storage.State == null || storageLoadFailed) {
-            runtimeUpdateState = RuntimeUpdateState.Unavailable;
-            latestRuntimeVersion = null;
-            RefreshRuntimeUpdateNotice();
-            return;
-        }
 
         using var cancellation = new CancellationTokenSource();
         runtimeUpdateCancellation = cancellation;
-        runtimeUpdateState = RuntimeUpdateState.NotChecked;
-        latestRuntimeVersion = null;
         runtimeUpdateButton.Enabled = false;
-        RefreshRuntimeUpdateNotice();
-
-        Version? available = null;
+        runtimeUpdateLabel.Visible = false;
+        latestRuntimeVersion = null;
         try {
-            available = await runtimeUpdateService.CheckAsync(cancellation.Token);
+            latestRuntimeVersion = await RuntimeService.CheckAsync(downloads, cancellation.Token);
         } catch (OperationCanceledException) when (cancellation.IsCancellationRequested) {
+            return;
         } catch (Exception error) {
-            Trace.TraceWarning("ReShade update check unavailable: {0}", error.Message);
+            WriteLog("Could not check for ReShade updates: " + error.Message);
         } finally {
             runtimeUpdateCancellation = null;
         }
@@ -359,70 +312,42 @@ public sealed partial class MainForm {
         if (IsClosing)
             return;
 
-        runtimeUpdateButton.Enabled = !storageControlsLocked;
-        if (cancellation.IsCancellationRequested)
-            return;
-
-        latestRuntimeVersion = available;
-        runtimeUpdateState = available == null ? RuntimeUpdateState.Unavailable : RuntimeUpdateState.Verified;
+        checkedForUpdates = true;
+        runtimeUpdateButton.Enabled = storageReady;
         RefreshRuntimeUpdateNotice();
     }
 
     private void RefreshRuntimeUpdateNotice() {
-        runtimeUpdateLabel.Links.Clear();
-        runtimeUpdateLabel.BackColor = Color.Transparent;
-        runtimeUpdateLabel.Text = "";
-        runtimeUpdateIcon.Visible = false;
-        bool showStatus = runtimeUpdateState is RuntimeUpdateState.Verified or RuntimeUpdateState.Unavailable;
-        runtimeUpdateNotice.Visible = showStatus;
-        if (!showStatus)
+        if (!checkedForUpdates || runtimeUpdateCancellation != null)
             return;
 
-        string description = "The ReShade update status could not be verified. Use the check button to try again.";
-        bool canOpenRuntimeSettings = false;
-        runtimeUpdateLabel.Text = "ReShade update unavailable";
-        if (runtimeUpdateState == RuntimeUpdateState.Verified && latestRuntimeVersion is { } latest) {
-            IEnumerable<string>? versions = presentation?.RuntimeVersions.Values;
-            Version? newestInstalled = versions?.Select(ParseInstalledVersion).Max();
-
-            if (newestInstalled != null && newestInstalled < latest) {
-                runtimeUpdateLabel.Text = $"ReShade {latest} update available";
-                canOpenRuntimeSettings = true;
-                description = $"ReShade {latest} is available. " +
-                    "Open Runtime & storage > Update ReShade. Close affected games before updating.";
-            } else if (newestInstalled != null) {
-                runtimeUpdateLabel.Text = "ReShade is up to date";
-                description = $"At least one installed ReShade build is up to date with official stable version {latest}. " +
-                    "Standard and add-on builds are compared using the newest known installed version.";
-            } else if (versions?.All(version => version == RuntimeNotInstalled) == true) {
-                runtimeUpdateLabel.Text = $"Get ReShade {latest}";
-                canOpenRuntimeSettings = true;
-                description = $"ReShade {latest} is the latest stable release. Open Runtime & storage > " +
-                    "Update ReShade to install it.";
-            } else {
-                runtimeUpdateLabel.Text = $"ReShade {latest} verified";
-                description = $"ReShade {latest} is the latest stable release. The installed runtime version could not be determined.";
-            }
-        }
-
-        runtimeUpdateIcon.Visible = canOpenRuntimeSettings;
-        runtimeUpdateLabel.LinkArea = new LinkArea(0, canOpenRuntimeSettings ? runtimeUpdateLabel.Text.Length : 0);
+        var (text, description, link) = UpdateStatus(installedVersions.Values, latestRuntimeVersion);
+        runtimeUpdateLabel.Text = text;
+        runtimeUpdateLabel.LinkArea = new LinkArea(0, link ? text.Length : 0);
         runtimeUpdateLabel.AccessibleDescription = description;
-        runtimeUpdateIcon.AccessibleDescription = description;
         runtimeUpdateToolTip.SetToolTip(runtimeUpdateLabel, description);
-        runtimeUpdateToolTip.SetToolTip(runtimeUpdateIcon, description);
+        runtimeUpdateLabel.Visible = true;
     }
 
-    private static Version? ParseInstalledVersion(string text) => Version.TryParse(text, out Version? version)
-        ? new Version(version.Major, version.Minor, Math.Max(0, version.Build)) : null;
+    internal static (string Text, string Description, bool Link) UpdateStatus(
+        IEnumerable<string> installed, Version? latest) {
+        if (latest == null)
+            return ("ReShade update unavailable", "Check Activity for details and try again.", false);
 
-    protected override void Dispose(bool disposing) {
-        if (disposing) {
-            runtimeUpdateCancellation?.Cancel();
-            runtimeUpdateService.Dispose();
-            runtimeUpdateToolTip.Dispose();
+        const string instructions = "Open Runtime & storage > Update ReShade. Close affected games first.";
+        if (installed.All(version => version == RuntimeNotInstalled))
+            return ($"Get ReShade {latest}", instructions, true);
+
+        bool unknown = false;
+        foreach (string value in installed) {
+            if (!Version.TryParse(value, out Version? version))
+                unknown = true;
+            else if (new Version(version.Major, version.Minor, Math.Max(0, version.Build)) < latest)
+                return ($"ReShade {latest} update available", instructions, true);
         }
 
-        base.Dispose(disposing);
+        return unknown
+            ? ($"ReShade {latest} available", "Could not verify both installed builds. " + instructions, true)
+            : ("ReShade is up to date", $"Both builds are at or above version {latest}.", false);
     }
 }

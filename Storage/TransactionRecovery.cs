@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using static ReShadeCentralized.LocalFiles;
 using static ReShadeCentralized.TransactionJournal;
@@ -20,21 +21,15 @@ public static partial class TransactionRecovery {
 
     public static TransactionJournal ReadJournal(string directory) {
         CheckDirectory(directory);
-        using var document = JsonDocument.Parse(ReadRecoveryText(Path.Combine(directory, JournalFileName)));
-        JsonElement root = document.RootElement;
-        if (root.ValueKind != JsonValueKind.Object
-            || !root.TryGetProperty("Status", out JsonElement status)
-            || status.ValueKind != JsonValueKind.String)
-            throw new InvalidDataException("The recovery journal has no valid status.");
-
-        TransactionJournal journal = root.Deserialize<TransactionJournal>(ManagerState.Json)!;
-        if (journal.Status is not (Pending or Committed or Restored)
+        string text = ReadRecoveryText(Path.Combine(directory, JournalFileName));
+        var journal = JsonSerializer.Deserialize<TransactionJournal>(text, ManagerState.Json);
+        if (journal == null || journal.Status is not (Pending or Committed or Restored)
             || journal.Files == null || journal.Mutations == null || journal.Registry == null
             || journal.RegistryMutations == null)
             throw new InvalidDataException("The recovery journal has an invalid status or contents.");
 
         string events = Path.Combine(directory, EventFileName);
-        if (journal.Status == Pending && (Exists(events) || Directory.Exists(events)))
+        if (journal.Status == Pending && Occupied(events))
             ReadEvents(events, journal);
 
         ValidateJournal(journal);
@@ -65,7 +60,7 @@ public static partial class TransactionRecovery {
 
     private static string ReadRecoveryText(string path) {
         CheckRecoveryFile(path);
-        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var file = File.OpenRead(path);
         if (file.Length > MaximumJournalBytes)
             throw new InvalidDataException("A recovery journal exceeds the supported size: " + path);
 
@@ -158,6 +153,7 @@ public static partial class TransactionRecovery {
 
         ILookup<string, FileMutation> mutations = journal.Mutations.ToLookup(
             mutation => NormalizePath(mutation.Path), StringComparer.OrdinalIgnoreCase);
+        // Check every destination before changing any, then recheck it at the point of restoration.
         var restore = new List<(FileSnapshot Snapshot, IEnumerable<FileMutation> Claims)>();
         foreach (FileSnapshot item in journal.Files.AsEnumerable().Reverse()) {
             IEnumerable<FileMutation> claims = mutations[NormalizePath(item.Path)];
@@ -188,7 +184,7 @@ public static partial class TransactionRecovery {
 
     private static void CheckLegacyTemporaryJournal(string journalPath) {
         string temp = journalPath + ".tmp";
-        if (Exists(temp) || Directory.Exists(temp))
+        if (Occupied(temp))
             CheckRecoveryFile(temp);
     }
 
@@ -236,39 +232,32 @@ public static partial class TransactionRecovery {
     }
 
     private static void RestoreFile(FileSnapshot snapshot, IEnumerable<FileMutation> claims, string directory) {
-        if (snapshot.Backup == null || snapshot.ExpectedModifiedHash != null) {
-            Restore();
+        if (snapshot.ExpectedModifiedHash != null) {
+            FileTransaction.RestoreValidatedRewrite(snapshot, Contained(directory, snapshot.Backup!));
             return;
         }
 
-        string backup = Contained(directory, snapshot.Backup);
-        CheckRecoveryFile(backup);
-        CheckParents(snapshot.Path);
-        Directory.CreateDirectory(Path.GetDirectoryName(snapshot.Path)!);
-        using var temp = new FileTransaction.TemporaryFile(snapshot.Path);
-        FileTransaction.CopyAndFlush(backup, temp.Path);
-        if (Hash(temp.Path) != snapshot.Hash)
-            throw new InvalidDataException("Recovery data changed while it was being restored: " + snapshot.Path);
-        Restore(temp.Path);
+        string path = snapshot.Path;
+        using FileTransaction.TemporaryFile? staged = snapshot.Backup == null ? null : new(path);
+        if (staged is { } temp) {
+            string backup = Contained(directory, snapshot.Backup!);
+            CheckRecoveryFile(backup);
+            CreateDirectory(Path.GetDirectoryName(path)!);
+            FileTransaction.CopyAndFlush(backup, temp.Path);
+            if (Hash(temp.Path) != snapshot.Hash)
+                throw new InvalidDataException("Recovery data changed while it was being restored: " + path);
+        }
 
-        void Restore(string? stagedBackup = null) {
-            if (InspectRestore(snapshot, claims, directory) is not { } current)
-                return;
+        if (InspectRestore(snapshot, claims, directory) is not { } current)
+            return;
+        if (current.Kind != FileMutationKind.Missing)
+            FileTransaction.DeleteClaimedFile(path, current);
 
-            if (snapshot.ExpectedModifiedHash != null) {
-                FileTransaction.RestoreValidatedRewrite(snapshot, Contained(directory, snapshot.Backup!));
-                return;
-            }
-
-            if (current.Kind != FileMutationKind.Missing)
-                FileTransaction.DeleteClaimedFile(snapshot.Path, current);
-
-            if (stagedBackup != null)
-                MoveWithRetry(stagedBackup, snapshot.Path, overwrite: false);
-            if (snapshot.LinkTarget != null) {
-                Directory.CreateDirectory(Path.GetDirectoryName(snapshot.Path)!);
-                File.CreateSymbolicLink(snapshot.Path, snapshot.LinkTarget);
-            }
+        if (staged is { } copy)
+            MoveWithRetry(copy.Path, path, overwrite: false);
+        else if (snapshot.LinkTarget != null) {
+            CreateDirectory(Path.GetDirectoryName(path)!);
+            File.CreateSymbolicLink(path, snapshot.LinkTarget);
         }
     }
 
@@ -286,32 +275,34 @@ public static partial class TransactionRecovery {
             if (journal.Status is not (Committed or Restored))
                 throw new IOException("An unfinished recovery folder cannot be removed.");
 
-            var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-                JournalFileName, LegacyTemporaryJournalName, EventFileName
+            var hashes = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) {
+                [JournalFileName] = null,
+                [LegacyTemporaryJournalName] = null,
+                [EventFileName] = null
             };
             foreach (FileSnapshot snapshot in journal.Files) {
                 if (snapshot.Backup != null)
-                    allowed.Add(snapshot.Backup);
+                    hashes.Add(snapshot.Backup, snapshot.Hash);
             }
 
-            var hashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (string file in files) {
-                if (!allowed.Contains(Path.GetFileName(file)))
+                string name = Path.GetFileName(file);
+                if (!hashes.TryGetValue(name, out string? expected))
                     throw new IOException("The recovery folder contains an unexpected file: " + file);
                 CheckRecoveryFile(file);
-                hashes[file] = Hash(file);
-            }
-            foreach (FileSnapshot snapshot in journal.Files.Where(item => item.Backup != null)) {
-                string backup = Contained(directory, snapshot.Backup!);
-                if (hashes.TryGetValue(backup, out string? actual) && actual != snapshot.Hash)
-                    throw new InvalidDataException("Recovery data changed and was preserved: " + backup);
+                string actual = Hash(file);
+                if (expected != null && actual != expected)
+                    throw new InvalidDataException("Recovery data changed and was preserved: " + file);
+                hashes[name] = actual;
             }
 
-            if (!hashes.ContainsKey(journalPath))
+            if (hashes[JournalFileName] == null)
                 throw new IOException("The recovery journal disappeared before cleanup: " + journalPath);
 
-            foreach (string file in files.Where(file => !Same(file, journalPath)).Append(journalPath))
-                FileTransaction.DeleteClaimedFile(file, new FileState(FileMutationKind.Contents, hashes[file]));
+            foreach (string file in files.Where(file => !Same(file, journalPath)).Append(journalPath)) {
+                var expected = new FileState(FileMutationKind.Contents, hashes[Path.GetFileName(file)]);
+                FileTransaction.DeleteClaimedFile(file, expected);
+            }
 
             Directory.Delete(directory);
         }
@@ -337,7 +328,7 @@ public static partial class TransactionRecovery {
             }
 
             string journalPath = Path.Combine(directory, JournalFileName);
-            if (!Exists(journalPath) && !Directory.Exists(journalPath)) {
+            if (!Occupied(journalPath)) {
                 string[] entries = Directory.GetFileSystemEntries(directory);
                 if (entries.Length == 0) {
                     Cleanup(directory, reportWarning);
@@ -368,26 +359,19 @@ public static partial class TransactionRecovery {
             Trace.TraceWarning("Could not report recovery warning: {0}", error.Message);
         }
     }
-
 }
 
 public sealed class FileSnapshot {
     public string Path { get; set; } = "";
     public string? Backup { get; set; }
-
     public string? Hash { get; set; }
-
     public string? LinkTarget { get; set; }
-
     public bool RestoreOnlyIfMissing { get; set; }
-
     public string? ExpectedModifiedHash { get; set; }
 
     internal FileState Original => LinkTarget != null
         ? new FileState(FileMutationKind.SymbolicLink, LinkTarget)
         : Backup != null ? new FileState(FileMutationKind.Contents, Hash) : new FileState(FileMutationKind.Missing, null);
-
-    internal FileState? Current { get; set; }
 }
 
 public sealed class TransactionJournal {
@@ -399,7 +383,10 @@ public sealed class TransactionJournal {
     internal const string Restored = "restored";
 
     public string Description { get; set; } = "";
+
+    [JsonRequired]
     public string Status { get; set; } = Pending;
+
     public List<FileSnapshot> Files { get; set; } = [];
     public List<FileMutation> Mutations { get; set; } = [];
     public List<RegistrySnapshot> Registry { get; set; } = [];
@@ -451,10 +438,7 @@ public sealed record RegistryMutation(LayerRegistration Registration, int? Value
 
 public sealed class JournalEvent {
     public FileSnapshot? File { get; set; }
-
     public RegistrySnapshot? Registry { get; set; }
-
     public FileMutation? Mutation { get; set; }
-
     public RegistryMutation? RegistryMutation { get; set; }
 }

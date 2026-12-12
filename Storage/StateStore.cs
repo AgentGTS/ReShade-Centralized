@@ -2,56 +2,37 @@ using System.Text.Json;
 
 namespace ReShadeCentralized;
 
-public sealed class StateStore {
+public sealed class StateStore(string applicationDirectory) {
     public const int CurrentSchemaVersion = 4;
 
     public static string DefaultDirectory =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "ReShade Centralized");
 
-    private string? ApplicationDirectory { get; init; }
+    private readonly string appDirectory = Path.GetFullPath(applicationDirectory);
     private string? selectedDirectory;
     private string? loadedStateHash;
-
-    public StateStore(string directory) => SelectDirectory(directory);
-
-    private StateStore() { }
-
-    public static StateStore ForApplication(string directory) =>
-        new() { ApplicationDirectory = Path.GetFullPath(directory) };
-
-    public bool IsSelected => selectedDirectory != null;
 
     public string DirectoryPath => selectedDirectory ??
         throw new InvalidOperationException("Choose a central storage folder first.");
 
-    public string? PointerPath => ApplicationDirectory == null ? null :
-        Path.Combine(ApplicationDirectory, "CentralStorage.txt");
+    private string PointerPath => Path.Combine(appDirectory, "CentralStorage.txt");
 
     public string StatePath => Path.Combine(DirectoryPath, "ReShadeCentralized.json");
     public string Recovery => Path.Combine(DirectoryPath, "Recovery-v2");
     public string Staging => Path.Combine(DirectoryPath, "Staging");
 
-    internal bool ReadSelection() {
-        if (PointerPath is not { } pointer)
-            return IsSelected;
+    internal string? ReadSelection() {
+        if (!RegularFileExists(PointerPath))
+            return null;
 
-        SelectDirectory(null);
-        if (!RegularFileExists(pointer))
-            return false;
-
-        using FileStream stream = File.OpenRead(pointer);
+        using FileStream stream = File.OpenRead(PointerPath);
         byte[] contents = LocalFiles.ReadLimitedBytes(stream, 64 * 1024,
-            "The central storage pointer is too large: " + pointer);
-        SelectDirectory(ConfigurationService.ReadConfigurationText(contents).Trim());
-
-        if (!Directory.Exists(DirectoryPath))
-            throw new IOException("Saved central storage is unavailable: " +
-                DirectoryPath + ". Reconnect its drive or choose a folder in Setup.");
-        return true;
+            "The central storage pointer is too large: " + PointerPath);
+        return ConfigurationService.ReadConfigurationText(contents).Trim();
     }
 
-    internal void SelectDirectory(string? directory) {
-        selectedDirectory = directory == null ? null : ValidateDirectory(directory);
+    internal void SelectDirectory(string directory) {
+        selectedDirectory = ValidateDirectory(directory);
         loadedStateHash = null;
     }
 
@@ -67,7 +48,7 @@ public sealed class StateStore {
         if (LocalFiles.Same(path, filesystemRoot))
             throw new InvalidDataException("Choose a central storage folder below the drive or share root.");
 
-        if (ApplicationDirectory is { } app && (LocalFiles.Same(path, app) || LocalFiles.IsBelow(path, app))) {
+        if (LocalFiles.Same(path, appDirectory) || LocalFiles.IsBelow(path, appDirectory)) {
             throw new InvalidDataException("Choose central storage outside the app folder so deleting the app " +
                 "keeps game settings and ReShade files.");
         }
@@ -77,11 +58,9 @@ public sealed class StateStore {
     }
 
     internal void RememberSelection() {
-        if (PointerPath is not { } pointer)
-            return;
-
+        string pointer = PointerPath;
         RegularFileExists(pointer);
-        Directory.CreateDirectory(ApplicationDirectory!);
+        LocalFiles.CreateDirectory(appDirectory);
         string temporary = pointer + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try {
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -99,11 +78,9 @@ public sealed class StateStore {
         }
     }
 
-    public ManagerState? Load() => Load(out _, out _);
-
     internal ManagerState? Load(out IReadOnlyList<string> repairs, out byte[] originalContents) {
         try {
-            if (!IsSelected || !RegularFileExists(StatePath)) {
+            if (!RegularFileExists(StatePath)) {
                 repairs = [];
                 originalContents = [];
                 loadedStateHash = null;
@@ -118,7 +95,7 @@ public sealed class StateStore {
 
             if (state.VulkanLayerDirectory != null
                 && !LocalFiles.Same(state.VulkanLayerDirectory, Path.Combine(DirectoryPath, "Vulkan"))) {
-                throw new InvalidDataException("This beta requires a fresh setup for Vulkan files stored outside " +
+                throw new InvalidDataException("This app requires a fresh setup for Vulkan files stored outside " +
                     "central storage. Unregister games with the previous build before setting up again.");
             }
 
@@ -132,9 +109,7 @@ public sealed class StateStore {
         }
     }
 
-    public string Save(
-        ManagerState state,
-        FileTransaction transaction) {
+    internal string Save(ManagerState state, FileTransaction transaction) {
         RegularFileExists(StatePath);
         byte[] contents = JsonSerializer.SerializeToUtf8Bytes(state, ManagerState.Json);
         return transaction.WriteBytesIfUnchanged(StatePath, loadedStateHash, contents) ??

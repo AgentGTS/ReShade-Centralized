@@ -10,8 +10,8 @@ public sealed partial class MainForm {
     private readonly HashSet<string> selectedPackageIds = new(StringComparer.OrdinalIgnoreCase);
     private Button? applySelectionButton;
     private List<ShaderPackage> catalog = [];
-    private (ManagerState? State, IReadOnlyList<ShaderPackage> Catalog,
-        IReadOnlyList<ShaderPackage> Rows)? packageRows;
+    private IReadOnlyList<ShaderPackage> displayedPackages = [];
+    private IReadOnlyDictionary<string, bool>? packageCompleteness;
 
     private void BuildPackages() {
         TableLayoutPanel layout = CreatePage("Shader packages");
@@ -40,7 +40,7 @@ public sealed partial class MainForm {
             else
                 selectedPackageIds.Remove(package.Id);
 
-            HashSet<string> required = ShaderDependencies.RequiredSelections(DisplayedPackages(catalog), selectedPackageIds);
+            HashSet<string> required = ShaderDependencies.RequiredSelections(displayedPackages, selectedPackageIds);
             selectedPackageIds.UnionWith(required);
             packageList.SetChecksWithRequired(selectedPackageIds, required);
             UpdatePackageActions();
@@ -48,51 +48,30 @@ public sealed partial class MainForm {
         UpdatePackageActions();
     }
 
-    private bool CanApplyPackages() => catalog.Count > 0
-        && (selectedPackageIds.Count > 0 || storage.State is { Packages.Count: > 0 });
-
-    private IReadOnlyList<ShaderPackage> DisplayedPackages(IReadOnlyList<ShaderPackage> availableCatalog) {
-        ManagerState? state = storage.State;
-        if (packageRows is { } previous && ReferenceEquals(previous.State, state)
-            && ReferenceEquals(previous.Catalog, availableCatalog))
-            return previous.Rows;
-
-        ShaderPackage[] local = state is { Packages.Count: > 0 }
-            ? ShaderLibrary.LocalPackages(availableCatalog, state.Packages).ToArray() : [];
-        IReadOnlyList<ShaderPackage> packages = local.Length == 0 ? availableCatalog : [.. availableCatalog, .. local];
-        packageRows = (state, availableCatalog, packages);
-        return packages;
-    }
-
-    private void SynchronizePackageChoices() {
-        selectedPackageIds.Clear();
-        selectedPackageIds.UnionWith(storage.State?.SelectedPackages ?? []);
-
-        if (selectedPackageIds.Count == 0) {
-            selectedPackageIds.UnionWith((storage.State?.Packages ?? []).Select(package => package.Id));
-            selectedPackageIds.UnionWith(catalog.Where(package => package.Required || package.Enabled)
+    private void RefreshPackages(ManagerState state, ShaderInventory inventory) {
+        displayedPackages = ShaderLibrary.DisplayedPackages(catalog, state.Packages);
+        packageCompleteness = inventory.Completeness;
+        if (!storageReady) {
+            selectedPackageIds.Clear();
+            selectedPackageIds.UnionWith(state.SelectedPackages);
+            if (selectedPackageIds.Count == 0) {
+                selectedPackageIds.UnionWith(state.Packages.Select(package => package.Id));
+                selectedPackageIds.UnionWith(catalog.Where(package => package.Enabled).Select(package => package.Id));
+            }
+            selectedPackageIds.UnionWith(displayedPackages.Where(package => package.InstalledOnly)
                 .Select(package => package.Id));
         }
 
-        IReadOnlyList<ShaderPackage> packages = DisplayedPackages(catalog);
-        selectedPackageIds.UnionWith(packages.Where(package => package.InstalledOnly).Select(package => package.Id));
-        selectedPackageIds.UnionWith(ShaderDependencies.RequiredSelections(packages, selectedPackageIds));
-    }
-
-    private void FilterPackages() {
+        if (catalog.Count > 0) {
+            selectedPackageIds.IntersectWith(displayedPackages.Select(package => package.Id));
+            selectedPackageIds.UnionWith(ShaderDependencies.RequiredSelections(displayedPackages, selectedPackageIds));
+        }
         BindPackageRows();
         UpdatePackageActions();
     }
 
-    private void BindPackageRows() {
-        ManagerState? state = storage.State;
-        packageList.SetPackages(
-            DisplayedPackages(catalog),
-            packageSearchBox.Text,
-            selectedPackageIds,
-            state,
-            ReferenceEquals(presentation?.State, state) ? presentation?.PackageCompleteness : null);
-    }
+    private void BindPackageRows() => packageList.SetPackages(
+        displayedPackages, packageSearchBox.Text, selectedPackageIds, packageCompleteness);
 
     private void UpdatePackageActions() {
         if (applySelectionButton == null)
@@ -101,13 +80,12 @@ public sealed partial class MainForm {
         bool updateOnly = selectedPackageIds.Count > 0 && storage.State != null
             && selectedPackageIds.SetEquals(storage.State.Packages.Select(package => package.Id));
         applySelectionButton.Text = updateOnly ? "Update selected" : "Apply selection";
-        applySelectionButton.Enabled = CanApplyPackages();
+        applySelectionButton.Enabled = catalog.Count > 0 && selectedPackageIds.Count > 0;
     }
 
     private async Task ApplyPackagesAsync() {
         packageList.EndEdit();
-        List<ShaderPackage> currentCatalog = catalog;
-        ShaderSelectionPlan plan = shaders.CreateShaderSelectionPlan(selectedPackageIds, currentCatalog);
+        ShaderSelectionPlan plan = shaders.CreateShaderSelectionPlan(selectedPackageIds, catalog);
 
         if (plan.Removals.Count > 0 && !ConfirmWarning(
             "Remove these shader packages and all files inside their central shader and texture folders, " +
@@ -119,11 +97,7 @@ public sealed partial class MainForm {
 
         await RunOperationAsync("Applying shader selection", async cancellationToken => {
             PackageUpdateReport report = await shaders.ApplyShaderSelectionAsync(
-                plan,
-                currentCatalog,
-                progress,
-                cancellationToken,
-                removalsConfirmed: true);
+                plan, progress, cancellationToken, removalsConfirmed: true);
             WriteLog(report.Summary);
 
             if (report.FailedCount == 0)
@@ -144,12 +118,8 @@ public sealed partial class MainForm {
         packageList.EndEdit();
         return RunOperationAsync("Refreshing catalog", async cancellationToken => {
             List<ShaderPackage> refreshed = await shaderCatalog.RefreshAsync(progress, cancellationToken);
-            IReadOnlyList<ShaderPackage> displayed = DisplayedPackages(refreshed);
-            HashSet<string> dependencies = ShaderDependencies.RequiredSelections(displayed, selectedPackageIds);
             cancellationToken.ThrowIfCancellationRequested();
             catalog = refreshed;
-            selectedPackageIds.IntersectWith(displayed.Select(package => package.Id));
-            selectedPackageIds.UnionWith(dependencies);
         });
     }
 

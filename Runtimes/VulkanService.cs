@@ -81,10 +81,8 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
     private bool IsEnabled(RegisteredLayer layer) =>
         layer.Registration.Kind == "Implicit" && registry.Read(layer.Registration) == 0;
 
-    public VulkanInspection Inspect(ManagerState? state) {
+    public VulkanInspection Inspect(ManagerState state) {
         const string missing = "No shared layer for one or both architectures. Choose Apply / repair.";
-        if (state == null)
-            return new(false, missing, []);
 
         var consumers = VulkanGames(state).Select(game => game.Executable).ToHashSet(StringComparer.OrdinalIgnoreCase);
         try {
@@ -95,9 +93,6 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
             IEnumerable<string> appLists = layers.Select(layer => layer.Manifest.AppsPath)
                 .Distinct(StringComparer.OrdinalIgnoreCase);
             foreach (string application in appLists.SelectMany(ReadAppEntries)) {
-                if (string.IsNullOrWhiteSpace(application))
-                    continue;
-
                 if (nonVulkan.Count == 0 || NormalizeConsumerPath(application) is not { } path || !nonVulkan.Contains(path))
                     consumers.Add(application);
             }
@@ -129,9 +124,9 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
         || error is InvalidDataException or JsonException or InvalidOperationException or KeyNotFoundException
             or System.ComponentModel.Win32Exception or BadImageFormatException;
 
-    internal static string? NormalizeConsumerPath(string path) {
+    internal static string? NormalizeConsumerPath(string? path) {
         try {
-            return Path.IsPathFullyQualified(path) ? LocalFiles.NormalizePath(path) : null;
+            return path != null && Path.IsPathFullyQualified(path) ? LocalFiles.NormalizePath(path) : null;
         } catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException) {
             return null;
         }
@@ -155,9 +150,6 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
         GameProfile? game = null,
         string? previousExecutable = null) =>
         EnsureLayers(state, transaction, requireBothViews: game == null, game, previousExecutable);
-
-    public void RefreshLayers(ManagerState state, FileTransaction transaction) =>
-        EnsureLayers(state, transaction, requireBothViews: false, null, null);
 
     internal void RefreshDeployedLayers(
         ManagerState state,
@@ -187,16 +179,11 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
 
         RestoreMissingOwnedLayers(state, UpdateOnce);
         List<RegisteredLayer> layers = RegisteredLayers();
-        var enabledByView = new Dictionary<string, RegisteredLayer?>();
-
         foreach (string view in LayerViews) {
             RegisteredLayer[] existing = LayersInView(layers, view);
             if (existing.Length > 0) {
                 RegisteredLayer[] enabled = existing.Where(IsEnabled).ToArray();
-                RegisteredLayer? first = enabled.FirstOrDefault();
-                enabledByView.Add(view, first);
-                if (first == null
-                    && (requireBothViews || game != null && view == ViewFor(game.Architecture)))
+                if (enabled.Length == 0 && (requireBothViews || game != null && view == ViewFor(game.Architecture)))
                     throw new InvalidOperationException(DisabledLayer);
 
                 foreach (RegisteredLayer owned in enabled.Where(layer => OwnsRegistration(state, layer.Registration))) {
@@ -218,13 +205,11 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
             if (!OwnsRegistration(state, registration))
                 state.OwnedVulkanRegistrations.Add(registration);
 
-            var layer = new RegisteredLayer(registration, new LayerManifest(manifest, Path.ChangeExtension(manifest, ".dll")));
-            layers.Add(layer);
-            enabledByView.Add(view, layer);
+            layers.Add(new(registration, new LayerManifest(manifest, Path.ChangeExtension(manifest, ".dll"))));
         }
 
         state.VulkanManaged = true;
-        WriteApps(state, transaction, layers, enabledByView, game, previousExecutable);
+        WriteApps(state, transaction, layers, game, previousExecutable);
     }
 
     private void RestoreMissingOwnedLayers(ManagerState state, Action<string, string> updateLayer) {
@@ -246,7 +231,7 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
 
     private static string ValidateLayerRuntime(ManagerState state) {
         string binaries = state.Paths.Binaries(state.VulkanBuild);
-        if (RuntimeService.PayloadFiles.Any(name => !File.Exists(Path.Combine(binaries, name)))) {
+        if (RuntimeService.PayloadFiles.Any(name => !LayerFileExists(Path.Combine(binaries, name)))) {
             throw new InvalidOperationException("The Vulkan runtime is not installed completely. " +
                 "Open Runtime & storage > Update ReShade, then retry Apply / repair.");
         }
@@ -267,10 +252,9 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
         foreach (string extension in new[] { ".dll", ".json" }) {
             string name = "ReShade" + view + extension;
             string target = Path.Combine(directory, name);
-            LocalFiles.CheckParents(target);
-            bool exists = File.Exists(target);
+            bool exists = LayerFileExists(target);
             string? hash = state.VulkanLayerFiles.GetValueOrDefault(target);
-            if (!AllowsLayerFile(target) || exists && (hash == null || LocalFiles.Hash(target, cancellationToken) != hash))
+            if (exists && (hash == null || LocalFiles.Hash(target, cancellationToken) != hash))
                 throw new IOException("Shared layer file was changed outside this app; preserving it: " + target);
 
             string source = Path.Combine(binaries, name);
@@ -283,12 +267,11 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
         }
     }
 
-    private static bool AllowsLayerFile(string path) => LocalFiles.Link(path) == null && !Directory.Exists(path);
+    private static bool LayerFileExists(string path) => LocalFiles.RequireRegularFileIfPresent(path,
+        "Shared layer path is not a regular file: " + path);
 
     private static bool SameRegistration(LayerRegistration first, LayerRegistration second) =>
-        string.Equals(first.Hive, second.Hive, StringComparison.OrdinalIgnoreCase)
-        && first.View == second.View
-        && string.Equals(first.Kind, second.Kind, StringComparison.OrdinalIgnoreCase)
+        first.Hive == second.Hive && first.View == second.View && first.Kind == second.Kind
         && SameAbsolutePath(first.Manifest, second.Manifest);
 
     private static bool OwnsRegistration(ManagerState state, LayerRegistration registration) =>
@@ -296,9 +279,7 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
         && state.OwnedVulkanRegistrations.Any(owned => SameRegistration(owned, registration));
 
     private static bool IsAppRegistration(ManagerState state, LayerRegistration registration) =>
-        string.Equals(registration.Hive, "HKLM", StringComparison.OrdinalIgnoreCase)
-        && string.Equals(registration.Kind, "Implicit", StringComparison.OrdinalIgnoreCase)
-        && registration.View is "32" or "64"
+        registration is { Hive: "HKLM", Kind: "Implicit", View: "32" or "64" }
         && SameAbsolutePath(registration.Manifest, LayerManifestPath(OwnedLayerDirectory(state), registration.View));
 
     private static string OwnedLayerDirectory(ManagerState state) => Path.Combine(state.Paths.Root, "Vulkan");
@@ -317,14 +298,8 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
         var result = new VulkanRemovalResult();
         string directory = OwnedLayerDirectory(state);
         string appsPath = AppListPath(directory);
-        if (state.OwnedVulkanRegistrations.Count > 0) {
-            LocalFiles.CheckParents(appsPath);
-            if (LocalFiles.Link(appsPath) != null) {
-                throw new IOException("The shared layer's application list was replaced by a link; keeping the layer: " +
-                    appsPath);
-            }
-
-            string[] consumers = ReadAppEntries(appsPath);
+        if (state.OwnedVulkanRegistrations.Count > 0 && LayerFileExists(appsPath)) {
+            string[] consumers = ReadAppEntries(ConfigurationService.ReadConfiguration(appsPath));
             if (consumers.Length > 0) {
                 throw new InvalidOperationException("Other games are still recorded as using this layer. " +
                     "Keep it installed. Application list: " + appsPath + "\n" + string.Join("\n", consumers));
@@ -345,12 +320,8 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
                         _ => "Registry value was changed outside the app"
                     };
                 }
-            } catch (Exception error) when (error is IOException
-                or InvalidDataException
-                or UnauthorizedAccessException
-                or ArgumentException
-                or System.Security.SecurityException
-                or System.ComponentModel.Win32Exception) {
+            } catch (Exception error) when (LocalFiles.IsPathError(error)
+                || error is InvalidDataException or System.ComponentModel.Win32Exception) {
                 reason = "Cannot verify ownership: " + error.Message;
             }
 
@@ -374,9 +345,8 @@ public sealed partial class VulkanService(ILayerRegistry registry) {
     private static string? CheckOwnedLayerFiles(ManagerState state, string directory, string view) {
         string manifest = LayerManifestPath(directory, view);
         foreach (string path in new[] { manifest, Path.ChangeExtension(manifest, ".dll") }) {
-            LocalFiles.CheckParents(path);
             if (!state.VulkanLayerFiles.TryGetValue(path, out string? hash)
-                || !AllowsLayerFile(path) || File.Exists(path) && LocalFiles.Hash(path) != hash)
+                || LayerFileExists(path) && LocalFiles.Hash(path) != hash)
                 return "Layer files were changed or their ownership cannot be verified";
         }
 

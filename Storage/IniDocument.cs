@@ -7,8 +7,6 @@ public sealed class IniDocument {
 
     public IniDocument(string text = "") => lines = text.Replace("\r\n", "\n").Split('\n').ToList();
 
-    public static IniDocument Read(string path) => new(File.Exists(path) ? File.ReadAllText(path) : "");
-
     private static string? Section(string line) {
         line = line.Trim();
         return line.StartsWith('[') && line.EndsWith(']') ? line[1..^1].Trim() : null;
@@ -99,9 +97,7 @@ public sealed class IniDocument {
     }
 
     public static string Join(IEnumerable<string> values) =>
-        string.Join(
-            ',',
-            values.Select(value => value.Replace(",", ",,")));
+        string.Join(',', values.Select(value => value.Replace(",", ",,")));
 
     public static string[] Split(string? value) {
         if (string.IsNullOrEmpty(value))

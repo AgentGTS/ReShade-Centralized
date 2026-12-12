@@ -106,9 +106,6 @@ internal sealed class GameFileInspection {
 public sealed record ExistingInstallationNotice(string Message, bool BlocksInstallation);
 
 public static class InstallationInspection {
-    public static string? GetInstallationWarning(GameProfile game) =>
-        GetInstallationWarning(game, new(StringComparer.OrdinalIgnoreCase));
-
     internal static string? GetInstallationWarning(
         GameProfile game, Dictionary<string, bool> availableTargets) {
         var issues = new List<string>();
@@ -144,56 +141,40 @@ public static class InstallationInspection {
             "\n\nUse Repair / edit to review the installation. Unrelated hook DLLs must be resolved first.";
     }
 
-    public static ExistingInstallationNotice? InspectExistingInstallation(
-        string executable,
-        RenderApi? api,
-        IReadOnlyList<OwnedLink> managedLinks,
-        bool includePaths = true) {
-        string? gamePath = PortableExecutable.GetValidatedGamePath(executable);
-        if (gamePath == null)
-            return null;
-
-        string directory = Path.GetDirectoryName(gamePath)!;
-        return InspectDirectory(directory, api, managedLinks, includePaths,
-            InspectionPaths(directory).Select(path => new GameFileInspection(path)));
-    }
-
     internal static ExistingInstallationNotice? InspectDirectory(
         string directory,
         RenderApi? api,
         IReadOnlyList<OwnedLink> managedLinks,
-        bool includePaths,
-        IEnumerable<GameFileInspection> files) {
+        Func<string, GameFileInspection> inspect) {
         string? proxy = api.HasValue ? Proxy(api.Value) : null;
         var unmanaged = new List<string>();
         var changed = new List<string>();
         var otherApis = new List<string>();
         var unrelated = new List<string>();
-        foreach (GameFileInspection file in files) {
+        foreach (GameFileInspection file in InspectionPaths(directory).Select(inspect)) {
             if (!file.Exists)
                 continue;
 
             string name = Path.GetFileName(file.FilePath);
-            string label = includePaths ? file.FilePath : name;
             OwnedLink? owned = managedLinks.FirstOrDefault(link => LocalFiles.Same(link.Path, file.FilePath));
             if (owned != null) {
                 if (file.PointsTo(owned.Target))
                     continue;
 
                 if (!file.CanReplaceLink) {
-                    changed.Add(label);
+                    changed.Add(name);
                     continue;
                 }
             }
 
             if (name == "ReShade.ini")
-                unmanaged.Add(label);
+                unmanaged.Add(name);
             else if (file.IsReShadeHook) {
-                unmanaged.Add(label);
+                unmanaged.Add(name);
                 if (api.HasValue && name != proxy)
-                    otherApis.Add(label);
+                    otherApis.Add(name);
             } else if (name == proxy)
-                unrelated.Add(label);
+                unrelated.Add(name);
         }
 
         string message;

@@ -16,35 +16,35 @@ public static class ShaderFiles {
     }
 
     internal static ShaderInventory InspectPackages(
-        ManagerState? state,
+        ManagerState state,
         CancellationToken cancellationToken,
         Action<int, int>? progress = null) {
         var inventory = new ShaderInventory();
-        if (state == null)
-            return inventory;
 
         HashSet<string>? effects = state.Games.Count > 0 ? inventory.InstalledEffects : null;
         int checkedPackages = 0;
         foreach (InstalledPackage package in state.Packages) {
             cancellationToken.ThrowIfCancellationRequested();
-            bool complete;
             try {
-                complete = InspectPackage(package, state.Paths, cancellationToken, effects);
-            } catch (Exception error) when (effects != null
-                && (error is InvalidDataException || LocalFiles.IsPathError(error))) {
-                complete = InspectPackage(package, state.Paths, cancellationToken);
-                inventory.EffectWarning = "Unable to check central shader packages: " + error.Message;
+                inventory.Completeness[package.Id] = InspectPackage(package, state.Paths, cancellationToken, effects);
+            } catch (Exception error) when (error is InvalidDataException || LocalFiles.IsPathError(error)) {
+                inventory.Completeness[package.Id] = false;
+                inventory.EffectWarning ??= "Unable to check central shader packages: " + error.Message;
                 effects = null;
             }
-            inventory.Completeness[package.Id] = complete;
             progress?.Invoke(++checkedPackages, state.Packages.Count);
         }
 
         return inventory;
     }
 
-    public static bool IsPackageComplete(InstalledPackage package, CentralPaths paths) =>
-        InspectPackage(package, paths, CancellationToken.None);
+    public static bool IsPackageComplete(InstalledPackage package, CentralPaths paths) {
+        try {
+            return InspectPackage(package, paths, CancellationToken.None);
+        } catch (Exception error) when (error is InvalidDataException || LocalFiles.IsPathError(error)) {
+            return false;
+        }
+    }
 
     internal static bool IsShaderRecord(string key) => key.StartsWith("shaders/", StringComparison.OrdinalIgnoreCase);
 
@@ -56,70 +56,62 @@ public static class ShaderFiles {
         bool checkComplete = true) {
         bool complete = checkComplete && package.Files.Keys.Any(IsPayload);
         var folders = new PackageFolders(paths, package.Id);
-        string? effectDirectory = effects != null ? folders.Shaders : null;
 
         foreach (string key in package.Files.Keys) {
             if (!complete && effects == null)
                 break;
             cancellationToken.ThrowIfCancellationRequested();
-            bool? exists = complete ? CheckManagedFile(folders, key) : null;
-            complete = exists == true;
-
-            if (effectDirectory != null && IsShaderRecord(key) && PresetShaderCheck.IsEffect(key)
-                && (exists ?? File.Exists(LocalFiles.Contained(effectDirectory, key["shaders/".Length..]))))
+            bool effect = effects != null && IsShaderRecord(key) && PresetShaderCheck.IsEffect(key);
+            if (!complete && !effect)
+                continue;
+            string path = folders.Resolve(key);
+            if (effect && File.Exists(path))
                 effects!.Add(Path.GetFileName(key));
+            complete = complete && IsManagedFile(path);
         }
         return complete;
     }
 
-    private static bool? CheckManagedFile(PackageFolders folders, string key) {
+    private static bool IsManagedFile(string path) {
         try {
-            string? path = folders.Resolve(key);
-            if (path == null)
-                return null;
-
-            LocalFiles.CheckParents(path);
-            return LocalFiles.Link(path) == null ? File.Exists(path) : null;
-        } catch (Exception error) when (error is IOException or ArgumentException or InvalidDataException) {
-            return null;
+            return LocalFiles.RequireRegularFileIfPresent(path, "Expected a regular package file: " + path);
+        } catch (Exception error) when (LocalFiles.IsPathError(error)) {
+            return false;
         }
     }
 
     internal sealed class PackageFolders(CentralPaths paths, string id) {
-        private string? shaders;
-        private string? textures;
-        public string Shaders => shaders ??= PackageDirectory(paths.Shaders, id);
-        public string Textures => textures ??= PackageDirectory(paths.Textures, id);
+        public string Shaders { get; } = PackageDirectory(paths.Shaders, id);
+        public string Textures { get; } = PackageDirectory(paths.Textures, id);
         public string[] All => [Shaders, Textures];
 
-        public string? Resolve(string key, bool allowTextureFallback = false) {
-            int slash = key.IndexOf('/');
-            string? directory = slash < 0 ? null : key.AsSpan(0, slash) switch {
-                "shaders" => Shaders,
-                "textures" => Textures,
-                _ => allowTextureFallback ? Textures : null
-            };
-            return directory == null ? null : LocalFiles.Contained(directory, key[(slash + 1)..]);
+        public string Resolve(string key) {
+            if (IsShaderRecord(key))
+                return LocalFiles.Contained(Shaders, key["shaders/".Length..]);
+            if (key.StartsWith("textures/", StringComparison.OrdinalIgnoreCase))
+                return LocalFiles.Contained(Textures, key["textures/".Length..]);
+            throw new InvalidDataException("Unknown shader package file type: " + key);
         }
     }
 
-    public static void CheckUnmodified(
-        InstalledPackage package,
-        CentralPaths paths,
-        CancellationToken cancellationToken = default) {
-        var missing = package.Files.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var folders = new PackageFolders(paths, package.Id);
+    private static void CheckUnmodified(
+        InstalledPackage? package, PackageFolders folders, CancellationToken cancellationToken) {
+        HashSet<string> missing = package?.Files.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase) ?? [];
         foreach ((string kind, string directory) in new[] {
             ("shaders", folders.Shaders), ("textures", folders.Textures)
         }) {
+            LocalFiles.CheckDirectory(directory);
             if (!Directory.Exists(directory))
                 continue;
 
             foreach (string path in EnumerateFiles(directory)) {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (package == null)
+                    throw new IOException("Unmanaged files occupy the package directory: " + directory);
+
                 string key = kind + "/" + Path.GetRelativePath(directory, path).Replace('\\', '/');
-                if (!package.Files.TryGetValue(key, out string? hash) || LocalFiles.Hash(path, cancellationToken) != hash)
-                {
+                if (!package.Files.TryGetValue(key, out string? hash)
+                    || LocalFiles.Hash(path, cancellationToken) != hash) {
                     throw new IOException($"Local changes were found in {path}. Restore the original files, " +
                         "or use Shader packages > Purge shader folder to reinstall all central shader packages.");
                 }
@@ -127,7 +119,7 @@ public static class ShaderFiles {
             }
         }
 
-        if (missing.Count > 0) {
+        if (package != null && missing.Count > 0) {
             throw new IOException($"Files are missing from {package.Name}. Restore the original files, " +
                 "or use Shader packages > Purge shader folder, then Apply selection.");
         }
@@ -183,19 +175,8 @@ public static class ShaderFiles {
         FileTransaction transaction,
         CancellationToken cancellationToken) {
         InstalledPackage? previous = state.Packages.SingleOrDefault(packageItem => packageItem.Id == package.Id);
-        if (previous != null)
-            CheckUnmodified(previous, state.Paths, cancellationToken);
-
         var folders = new PackageFolders(state.Paths, package.Id);
-        if (previous == null) {
-            string[] occupied = folders.All
-                .Where(path => Directory.Exists(path) && EnumerateFiles(path).Any()).ToArray();
-            if (occupied.Length > 0) {
-                throw new IOException("Unmanaged files occupy the package directory: " + string.Join(", ", occupied) +
-                    ". Use Shader packages > Purge shader folder, then Apply selection " +
-                    "to reinstall all central shader packages.");
-            }
-        }
+        CheckUnmodified(previous, folders, cancellationToken);
 
         var directories = new List<string>();
         var files = new List<string>();
@@ -243,11 +224,9 @@ public static class ShaderFiles {
         }
 
         if (previous != null) {
-            foreach (string file in previous.Files.Keys.Except(installed.Files.Keys, StringComparer.OrdinalIgnoreCase))
-            {
+            foreach (string file in previous.Files.Keys.Except(installed.Files.Keys, StringComparer.OrdinalIgnoreCase)) {
                 cancellationToken.ThrowIfCancellationRequested();
-                string target = folders.Resolve(file, allowTextureFallback: true)
-                    ?? throw new InvalidDataException("Unknown shader package file type: " + file);
+                string target = folders.Resolve(file);
                 if (!transaction.DeleteIfUnchanged(target, expectedHash: previous.Files[file]))
                     throw new IOException("A shader file changed while it was being updated: " + target);
             }
@@ -260,23 +239,14 @@ public static class ShaderFiles {
         void Copy(string source, string kind, string target, string relative) {
             string destination = LocalFiles.Contained(target, relative);
             string key = kind + "/" + relative.Replace('\\', '/');
-            CopyPackageFile(source, destination, key, previous, installed, transaction, cancellationToken);
+            if (installed.Files.ContainsKey(key))
+                throw new InvalidDataException("Multiple package files target the same shader path: " + destination);
+
+            LocalFiles.RequireRegularFileIfPresent(source, "Unexpected file link: " + source);
+            string? expected = previous?.Files.GetValueOrDefault(key);
+            installed.Files[key] = transaction.CopyValidated(source, destination, expected, cancellationToken)
+                ?? throw new IOException("A shader file changed while it was being updated: " + destination);
         }
-    }
-
-    private static void CopyPackageFile(
-        string source, string destination, string key, InstalledPackage? previous, InstalledPackage installed,
-        FileTransaction transaction, CancellationToken cancellationToken) {
-        if (installed.Files.ContainsKey(key))
-            throw new InvalidDataException("Multiple package files target the same shader path: " + destination);
-
-        LocalFiles.CheckParents(source);
-        if (LocalFiles.Link(source) != null)
-            throw new IOException("Unexpected file link: " + source);
-
-        string? expected = previous?.Files.GetValueOrDefault(key);
-        installed.Files[key] = transaction.CopyValidated(source, destination, expected, cancellationToken)
-            ?? throw new IOException("A shader file changed while it was being updated: " + destination);
     }
 
     private static bool IsPayload(string key) {
@@ -301,7 +271,7 @@ public static class ShaderFiles {
 
     public static List<string> DuplicateEffects(ManagerState state) {
         var managedEffects = state.Packages.SelectMany(package => package.Files.Keys
-            .Where(path => path.StartsWith("shaders/") && path.EndsWith(".fx", StringComparison.OrdinalIgnoreCase))
+            .Where(path => IsShaderRecord(path) && PresetShaderCheck.IsEffect(path))
             .Select(path => (Name: Path.GetFileName(path), Package: package.Name)));
         return managedEffects.GroupBy(effect => effect.Name, StringComparer.OrdinalIgnoreCase)
             .Where(group => group.Count() > 1)

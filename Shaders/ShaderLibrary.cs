@@ -1,11 +1,8 @@
-using System.Text.Json;
-
 namespace ReShadeCentralized;
 
 public sealed class ShaderLibrary(CentralStorage storage, Downloads downloads) {
-    public async Task<PackageUpdateReport> ApplyShaderSelectionAsync(
+    internal async Task<PackageUpdateReport> ApplyShaderSelectionAsync(
         ShaderSelectionPlan plan,
-        IReadOnlyList<ShaderPackage> catalog,
         IProgress<string>? progress,
         CancellationToken cancellationToken,
         bool removalsConfirmed = false) {
@@ -17,30 +14,19 @@ public sealed class ShaderLibrary(CentralStorage storage, Downloads downloads) {
         var report = new PackageUpdateReport();
 
         await storage.RunAsync(async () => {
-            var (currentPlan, packages, skipped) = BuildSelectionPlan(
-                plan.Selected.Select(package => package.Id).ToHashSet(StringComparer.OrdinalIgnoreCase),
-                catalog);
-            if (currentPlan.Fingerprint != plan.Fingerprint
-                || !currentPlan.Removals.Select(package => package.Id)
-                    .SequenceEqual(plan.Removals.Select(package => package.Id), StringComparer.OrdinalIgnoreCase))
+            // Every committed change replaces the current state. Saving the choices also checks the file on disk.
+            if (!ReferenceEquals(storage.State, plan.State))
                 throw new IOException("Shader selections or installed packages changed. Review the removals again.");
 
-            if (skipped != null)
-                ReportResult((false, skipped));
+            SaveShaderChoices(plan.Selected.Select(package => package.Id), cancellationToken);
 
-            SaveShaderChoices(currentPlan.Selected.Select(package => package.Id), cancellationToken);
-
-            foreach (ShaderPackage package in packages) {
+            foreach (ShaderPackage package in plan.Selected.Where(package => !package.InstalledOnly)
+                .OrderBy(ShaderDependencies.InstallOrder)) {
                 cancellationToken.ThrowIfCancellationRequested();
-                ManagerState state = storage.RequireState();
-                ShaderPackage[] missingDependencies = ShaderDependencies.Dependencies(package, packages)
-                    .Where(dependency => !state.Packages.Any(installed => installed.Id == dependency.Id
-                        && ShaderFiles.IsPackageComplete(installed, state.Paths)))
-                    .ToArray();
-                if (missingDependencies.Length > 0) {
-                    ReportResult((false, $"Skipped {package.Name}: required packages are unavailable: " +
-                        string.Join(", ", missingDependencies.Select(dependency => dependency.Name)) +
-                        ". In Shader packages, select those packages and apply the selection again. " +
+                string[] missing = ShaderDependencies.Missing(package, plan.Selected, storage.RequireState());
+                if (missing.Length > 0) {
+                    ReportResult((false, $"Skipped {package.Name}. Missing required packages: " +
+                        string.Join(", ", missing) + ". Refresh the catalog and apply the selection again. " +
                         "Existing files were retained."));
                     continue;
                 }
@@ -48,14 +34,9 @@ public sealed class ShaderLibrary(CentralStorage storage, Downloads downloads) {
                 ReportResult(await UpdatePackageAsync(package, progress, cancellationToken));
             }
 
-            if (currentPlan.Removals.Count > 0) {
-                var catalogById = catalog.ToDictionary(package => package.Id, StringComparer.Ordinal);
-                ShaderPackage Describe(InstalledPackage package) =>
-                    catalogById.GetValueOrDefault(package.Id) ?? PackageDescriptor(package);
-                foreach (InstalledPackage removal in OrderShaderRemovals(currentPlan.Removals, Describe)) {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    ReportResult(RemoveShaderPackage(removal, Describe, cancellationToken), removal: true);
-                }
+            foreach (InstalledPackage removal in plan.Removals) {
+                cancellationToken.ThrowIfCancellationRequested();
+                ReportResult(RemoveShaderPackage(removal, plan.Packages, cancellationToken), removal: true);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -106,11 +87,6 @@ public sealed class ShaderLibrary(CentralStorage storage, Downloads downloads) {
         IProgress<string>? progress,
         CancellationToken cancellationToken) {
         try {
-            ManagerState updatedState = storage.RequireState().Clone();
-            InstalledPackage? installed = updatedState.Packages.SingleOrDefault(item => item.Id == package.Id);
-            if (installed != null)
-                ShaderFiles.CheckUnmodified(installed, updatedState.Paths, cancellationToken);
-
             using var staging = new StagingDirectory(storage.Store, warning => progress?.Report(warning));
             progress?.Report("Updating " + package.Name);
             string zip = Path.Combine(staging.Path, "package.zip");
@@ -119,6 +95,7 @@ public sealed class ShaderLibrary(CentralStorage storage, Downloads downloads) {
             string source = Path.Combine(staging.Path, "extracted");
             SafeArchive.Extract(zip, source, cancellationToken);
 
+            ManagerState updatedState = storage.RequireState().Clone();
             using FileTransaction transaction = storage.BeginTransaction("Update shader package: " + package.Name);
             ShaderFiles.InstallExtracted(package, source, updatedState, transaction, cancellationToken);
             ConfigurationService.UpdateAll(updatedState, transaction, cancellationToken);
@@ -139,31 +116,20 @@ public sealed class ShaderLibrary(CentralStorage storage, Downloads downloads) {
         }
     }
 
-    public static ShaderPackage PackageDescriptor(InstalledPackage installed) => new() {
+    private static ShaderPackage PackageDescriptor(InstalledPackage installed) => new() {
         Id = installed.Id,
         Name = installed.Name,
         Repository = installed.Repository,
         InstalledOnly = true
     };
 
-    internal static IEnumerable<ShaderPackage> LocalPackages(
+    internal static IReadOnlyList<ShaderPackage> DisplayedPackages(
         IReadOnlyList<ShaderPackage> catalog, IEnumerable<InstalledPackage> installed) {
         var listed = catalog.Select(package => package.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return installed.Where(package => !listed.Contains(package.Id)).Select(PackageDescriptor);
+        return [.. catalog, .. installed.Where(package => !listed.Contains(package.Id)).Select(PackageDescriptor)];
     }
 
-    public ShaderSelectionPlan CreateShaderSelectionPlan(
-        IReadOnlyList<ShaderPackage> selected,
-        IReadOnlyList<ShaderPackage> catalog) =>
-        CreateShaderSelectionPlan(
-            selected.Select(package => package.Id).ToHashSet(StringComparer.OrdinalIgnoreCase), catalog);
-
     internal ShaderSelectionPlan CreateShaderSelectionPlan(
-        IReadOnlySet<string> requested,
-        IReadOnlyList<ShaderPackage> catalog) =>
-        BuildSelectionPlan(requested, catalog).Plan;
-
-    private (ShaderSelectionPlan Plan, IReadOnlyList<ShaderPackage> Downloads, string? Skipped) BuildSelectionPlan(
         IReadOnlySet<string> requested,
         IReadOnlyList<ShaderPackage> catalog) {
         ManagerState state = storage.RequireState();
@@ -171,25 +137,18 @@ public sealed class ShaderLibrary(CentralStorage storage, Downloads downloads) {
             throw new InvalidDataException("Refresh the shader catalog before applying a selection; " +
                 "required effects are missing.");
         }
-        ShaderPackage[] selectedCatalog = catalog.Where(package => requested.Contains(package.Id)).ToArray();
-        string? skipped = null;
-        IReadOnlyList<ShaderPackage> downloads = ShaderDependencies.WithDependencies(selectedCatalog, catalog,
-            (package, message) => skipped = $"Skipped {package.Name}: {message}");
-        ShaderPackage[] desired = selectedCatalog
-            .Concat(downloads)
-            .Concat(LocalPackages(catalog, state.Packages).Where(package => requested.Contains(package.Id)))
-            .DistinctBy(package => package.Id, StringComparer.OrdinalIgnoreCase)
+        IReadOnlyList<ShaderPackage> packages = DisplayedPackages(catalog, state.Packages);
+        HashSet<string> required = ShaderDependencies.RequiredSelections(packages, requested);
+        ShaderPackage[] desired = packages.Where(package => requested.Contains(package.Id) || required.Contains(package.Id))
             .OrderBy(package => package.Id, StringComparer.Ordinal)
             .ToArray();
         HashSet<string> ids = desired.Select(package => package.Id)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        InstalledPackage[] removals = state.Packages.Where(package => !ids.Contains(package.Id))
-            .OrderBy(package => package.Id, StringComparer.Ordinal)
-            .Select(package => package.Clone())
+        var byId = packages.ToDictionary(package => package.Id, StringComparer.OrdinalIgnoreCase);
+        var removals = state.Packages.Where(package => !ids.Contains(package.Id))
+            .OrderByDescending(package => ShaderDependencies.InstallOrder(byId[package.Id]))
             .ToArray();
-        string input = state.Paths.Root + JsonSerializer.Serialize(desired, ManagerState.Json) +
-            JsonSerializer.Serialize(removals, ManagerState.Json);
-        return (new(desired, removals, LocalFiles.HashText(input)), downloads, skipped);
+        return new(state, byId, desired, removals);
     }
 
     private void SaveShaderChoices(IEnumerable<string> desired, CancellationToken cancellationToken) {
@@ -199,30 +158,14 @@ public sealed class ShaderLibrary(CentralStorage storage, Downloads downloads) {
         storage.Commit(updated, transaction, cancellationToken);
     }
 
-    private static IEnumerable<InstalledPackage> OrderShaderRemovals(
-        IReadOnlyList<InstalledPackage> removals,
-        Func<InstalledPackage, ShaderPackage> describe) {
-        var remaining = removals.Select(installed => (Installed: installed, Package: describe(installed))).ToList();
-        while (remaining.Count > 0) {
-            int index = remaining.FindIndex(candidate =>
-                !remaining.Any(other => ShaderDependencies.Requires(other.Package, candidate.Package)));
-            if (index < 0)
-                throw new InvalidDataException("Shader package dependencies contain a cycle. " +
-                    "No further packages were removed.");
-            InstalledPackage next = remaining[index].Installed;
-            remaining.RemoveAt(index);
-            yield return next;
-        }
-    }
-
     private (bool Removed, string Message) RemoveShaderPackage(
         InstalledPackage package,
-        Func<InstalledPackage, ShaderPackage> describe,
+        IReadOnlyDictionary<string, ShaderPackage> packages,
         CancellationToken cancellationToken) {
         try {
             ManagerState state = storage.RequireState();
-            ShaderPackage target = describe(package);
-            string[] consumers = state.Packages.Select(describe)
+            ShaderPackage target = packages[package.Id];
+            string[] consumers = state.Packages.Select(item => packages[item.Id])
                 .Where(other => ShaderDependencies.Requires(other, target))
                 .Select(other => other.Name)
                 .ToArray();
@@ -287,43 +230,26 @@ public sealed class PackageUpdateReport {
         $"Shader packages: {InstalledCount} installed/updated, {RemovedCount} removed, {FailedCount} failed.";
 }
 
-public sealed record ShaderSelectionPlan(
+internal sealed record ShaderSelectionPlan(
+    ManagerState State,
+    IReadOnlyDictionary<string, ShaderPackage> Packages,
     IReadOnlyList<ShaderPackage> Selected,
-    IReadOnlyList<InstalledPackage> Removals,
-    string Fingerprint);
+    IReadOnlyList<InstalledPackage> Removals);
 
-public static class ShaderDependencies {
-    public static IReadOnlyList<ShaderPackage> WithDependencies(
-        IEnumerable<ShaderPackage> selected,
-        IReadOnlyList<ShaderPackage> catalog,
-        Action<ShaderPackage, string>? dependencyUnavailable = null) {
-        var result = selected.Concat(catalog.Where(package => package.Required))
-            .DistinctBy(package => package.Id)
-            .ToList();
+internal static class ShaderDependencies {
+    // Install standard effects first and BFBFX after ZenteonFX. Uninstall in reverse order.
+    internal static int InstallOrder(ShaderPackage package) => package.Required ? 0 : UsesFramework(package) ? 2 : 1;
 
-        ShaderPackage? dependent = result.SingleOrDefault(UsesFramework);
-        if (dependent != null) {
-            ShaderPackage? framework = catalog.SingleOrDefault(IsFramework);
-            if (framework == null) {
-                const string message = "BFBFX requires ZenteonFX, which is missing from the catalog. " +
-                    "Open Shader packages > Refresh catalog, then apply the selection again.";
-                result.Remove(dependent);
-                dependencyUnavailable?.Invoke(dependent, message);
-            } else if (!result.Any(package => package.Id == framework.Id))
-                result.Add(framework);
-        }
+    internal static string[] Missing(ShaderPackage package, IReadOnlyList<ShaderPackage> selection, ManagerState state) {
+        if (UsesFramework(package) && !selection.Any(IsFramework))
+            return ["ZenteonFX"];
 
-        return result.OrderByDescending(package => package.Required)
-            .ThenBy(package => package.Id == dependent?.Id)
-            .ThenBy(
-                package => package.Id,
-                StringComparer.Ordinal)
-            .ToList();
+        return selection.Where(candidate => Requires(package, candidate))
+            .Where(candidate => !state.Packages.Any(installed => installed.Id == candidate.Id
+                && ShaderFiles.IsPackageComplete(installed, state.Paths)))
+            .Select(candidate => candidate.Name)
+            .ToArray();
     }
-
-    public static IEnumerable<ShaderPackage> Dependencies(
-        ShaderPackage package,
-        IReadOnlyList<ShaderPackage> selection) => selection.Where(candidate => Requires(package, candidate));
 
     internal static bool Requires(ShaderPackage package, ShaderPackage candidate) =>
         candidate.Id != package.Id

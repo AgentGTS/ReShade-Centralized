@@ -41,38 +41,53 @@ public sealed class CentralStorage(StateStore store, ILayerRegistry registry) : 
     internal void Commit(ManagerState state, FileTransaction transaction, CancellationToken cancellationToken) {
         cancellationToken.ThrowIfCancellationRequested();
         string savedHash = Store.Save(state, transaction);
+        cancellationToken.ThrowIfCancellationRequested();
         transaction.Commit();
         Store.AcceptSavedState(savedHash);
         State = state;
     }
 
-    public void Open() => Open(CancellationToken.None);
+    // A saved path must still contain its state. Only an explicit folder choice can create a store.
+    internal Task OpenAsync(string? folder, CancellationToken cancellationToken) =>
+        RunWithGateAsync(() => {
+            if (State != null)
+                throw new InvalidOperationException("A central folder is already configured.");
 
-    internal void Open(CancellationToken cancellationToken) {
-        if (!operationGate.Wait(0))
-            throw new IOException("Central storage is already in use by this app instance.");
+            string? path = folder ?? Store.ReadSelection();
+            if (path == null)
+                return Task.CompletedTask;
 
-        try {
-            State = null;
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!Store.ReadSelection())
-                return;
+            Store.SelectDirectory(path);
+            if (folder == null && !Directory.Exists(Store.DirectoryPath))
+                throw new IOException("Saved central storage is unavailable: " + Store.DirectoryPath +
+                    ". Reconnect its drive or choose a folder in Setup.");
 
             using SafeFileHandle lease = StorageLease.Acquire(Store.DirectoryPath);
             State = LoadStorage(cancellationToken);
-            if (State == null && Store.PointerPath != null) {
-                throw new InvalidDataException("Saved central storage has no registration state: " +
-                    Store.DirectoryPath + ". Select the existing central folder in Setup.");
-            }
-        } catch {
-            if (Store.PointerPath != null)
-                Store.SelectDirectory(null);
+            if (State == null) {
+                if (folder == null)
+                    throw new InvalidDataException("Saved central storage has no registration state: " +
+                        Store.DirectoryPath + ". Select the existing central folder in Setup.");
 
-            throw;
-        } finally {
-            operationGate.Release();
-        }
-    }
+                CentralPaths paths = CentralPaths.At(Store.DirectoryPath);
+                CheckNewStorage(paths);
+                using FileTransaction transaction = CreateTransaction("Initialize central storage");
+                foreach (string directory in paths.Directories())
+                    LocalFiles.CreateDirectory(directory);
+                Commit(new ManagerState { Paths = paths }, transaction, cancellationToken);
+            }
+
+            if (folder != null) {
+                try {
+                    Store.RememberSelection();
+                } catch (Exception error) when (error is IOException or UnauthorizedAccessException) {
+                    ReportWarning("Central storage is ready, but its location could not be saved beside the app. " +
+                        "Select the same central folder on the next launch. " + error.Message);
+                }
+            }
+
+            return Task.CompletedTask;
+        }, cancellationToken);
 
     private ManagerState? LoadStorage(CancellationToken cancellationToken) {
         RecoverPending();
@@ -88,10 +103,7 @@ public sealed class CentralStorage(StateStore store, ILayerRegistry registry) : 
                 Guid.NewGuid().ToString("N") + ".json"));
         if (!transaction.WriteBytesIfAbsent(backup, originalSettings))
             throw new IOException("Cannot preserve the original settings before migration: " + backup);
-        string savedHash = Store.Save(state, transaction);
-        cancellationToken.ThrowIfCancellationRequested();
-        transaction.Commit();
-        Store.AcceptSavedState(savedHash);
+        Commit(state, transaction, cancellationToken);
         ReportWarning("Original storage settings were backed up before migration: " + backup);
         foreach (string repair in repairs)
             ReportWarning(repair);
@@ -146,47 +158,8 @@ public sealed class CentralStorage(StateStore store, ILayerRegistry registry) : 
         return result;
     }
 
-    public Task InitializeAsync(string root, CancellationToken cancellationToken) =>
-        RunWithGateAsync(() => {
-            if (State != null) {
-                throw new InvalidOperationException("A central folder is already configured. " +
-                    "Changing storage requires a fresh beta setup.");
-            }
-
-            string? previousDirectory = Store.IsSelected ? Store.DirectoryPath : null;
-            try {
-                Store.SelectDirectory(root);
-                using SafeFileHandle lease = StorageLease.Acquire(Store.DirectoryPath);
-                ManagerState? existing = LoadStorage(cancellationToken);
-                cancellationToken.ThrowIfCancellationRequested();
-                if (existing != null)
-                    State = existing;
-                else {
-                    CheckNewStorage();
-                    using FileTransaction transaction = CreateTransaction("Initialize central storage");
-                    var updatedState = new ManagerState { Paths = CentralPaths.At(root) };
-                    foreach (string path in updatedState.Paths.Directories())
-                        LocalFiles.CreateDirectory(path);
-                    Commit(updatedState, transaction, cancellationToken);
-                }
-            } catch {
-                Store.SelectDirectory(previousDirectory);
-                throw;
-            }
-
-            try {
-                Store.RememberSelection();
-            } catch (Exception error) when (error is IOException or UnauthorizedAccessException) {
-                ReportWarning("Central storage is ready, but its location could not be saved beside the app. " +
-                    "Select the same central folder on the next launch. " + error.Message);
-            }
-
-            return Task.CompletedTask;
-        }, cancellationToken);
-
-    private void CheckNewStorage() {
-        string root = Store.DirectoryPath;
-        CentralPaths paths = CentralPaths.At(root);
+    private void CheckNewStorage(CentralPaths paths) {
+        string root = paths.Root;
         var allowed = paths.Directories().Append(paths.ShaderRoot).Append(Store.Recovery).Append(Store.Staging)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         string lockPath = Path.Combine(root, StorageLease.FileName);

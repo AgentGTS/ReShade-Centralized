@@ -9,11 +9,9 @@ internal sealed class GameDialog : Form {
     public InstallationPlan? ReviewedPlan { get; private set; }
     public bool ReplacementConfirmed => replaceConfirmation.Checked;
 
-    private readonly RuntimeBuild global;
     private readonly GameProfile original;
     private CancellationTokenSource? detectionCancellation;
     private RuntimeBuild? nonVulkanBuild;
-    private bool usingGlobalBuild;
     private bool sizingDialog;
     private Font? confirmationFont;
 
@@ -73,11 +71,9 @@ internal sealed class GameDialog : Form {
 
 
     public GameDialog(ManagerState state, GameProfile? game = null) {
-        global = state.VulkanBuild;
         original = game ?? new();
         this.state = state;
-        managedLinks = state.Games.SelectMany(profile => profile.Links).Concat(original.Links)
-            .DistinctBy(link => link.Path, StringComparer.OrdinalIgnoreCase).ToArray();
+        managedLinks = state.Games.SelectMany(profile => profile.Links).ToArray();
         bool editing = game != null && state.Games.Any(profile => profile.Id == game.Id);
         Text = editing ? "Repair / edit game" : game == null ? "Install game" : "Manage Vulkan game";
         ClientSize = new(MinimumClientWidth, MinimumClientHeight);
@@ -95,7 +91,7 @@ internal sealed class GameDialog : Form {
         executable.Text = original.Executable;
         api.SelectedItem = !string.IsNullOrWhiteSpace(game?.Executable) ? original.Api : ApiPlaceholder;
         build.SelectedItem = game == null ? BuildPlaceholder :
-            api.SelectedItem is RenderApi.Vulkan ? global : original.Build;
+            api.SelectedItem is RenderApi.Vulkan ? state.VulkanBuild : original.Build;
         build.Format += (_, e) => {
             if (api.SelectedItem is RenderApi.Vulkan && e.ListItem is RuntimeBuild runtimeBuild)
                 e.Value = $"{DisplayNames.For(runtimeBuild)} (Global)";
@@ -145,7 +141,7 @@ internal sealed class GameDialog : Form {
         };
         replaceConfirmation.CheckedChanged += (_, _) => UpdateInstallButton();
         executable.TextChanged += (_, _) => {
-            CancelApiDetection();
+            detectionCancellation?.Cancel();
             SetDetectionHint("Check graphics API", ApiCheckState.Ready, resizeDialog: false);
             UpdateInstallationNotice();
         };
@@ -179,31 +175,30 @@ internal sealed class GameDialog : Form {
         if (api.SelectedItem is not RenderApi selectedApi || build.SelectedItem is not RuntimeBuild selectedBuild)
             throw new InvalidOperationException("Select a graphics API and ReShade build before installing.");
 
-        GameProfile game = original.Clone();
-        game.Executable = executable.Text.Trim();
-        game.Name = Path.GetFileName(game.Executable);
-        game.Api = selectedApi;
-        game.Build = game.Api == RenderApi.Vulkan ? global : selectedBuild;
-        return game;
+        return new() {
+            Id = original.Id,
+            Executable = executable.Text.Trim(),
+            Api = selectedApi,
+            Build = selectedBuild
+        };
     }
 
     private void UpdateBuild() {
         bool vulkan = api.SelectedItem is RenderApi.Vulkan;
-        if (vulkan && !usingGlobalBuild) {
+        if (vulkan && build.Enabled) {
             nonVulkanBuild = build.SelectedItem as RuntimeBuild?;
             build.Enabled = false;
-            build.SelectedItem = global;
-        } else if (!vulkan && usingGlobalBuild)
+            build.SelectedItem = state.VulkanBuild;
+        } else if (!vulkan && !build.Enabled)
             build.SelectedItem = nonVulkanBuild.HasValue ? nonVulkanBuild.Value : BuildPlaceholder;
 
-        usingGlobalBuild = vulkan;
         build.Enabled = !vulkan;
         buildLabel.Text = vulkan ? "Global build" : "Build";
         UpdateInstallationNotice();
     }
 
     private async Task DetectApiAsync() {
-        CancelApiDetection();
+        detectionCancellation?.Cancel();
         string path = executable.Text.Trim();
         if (path.Length == 0) {
             SetDetectionHint(
@@ -232,8 +227,6 @@ internal sealed class GameDialog : Form {
                 detectionCancellation = null;
         }
     }
-
-    private void CancelApiDetection() => detectionCancellation?.Cancel();
 
     private void HighlightCheckLink(bool highlighted) {
         if (detectionIcon.State != ApiCheckState.Ready)
@@ -265,27 +258,22 @@ internal sealed class GameDialog : Form {
 
     private void UpdateInstallationNotice() {
         string path = executable.Text.Trim();
-        ExistingInstallationNotice? notice;
+        ExistingInstallationNotice? notice = null;
         InstallationPlan? plan = null;
         try {
-            if (path.Length > 0
-                && api.SelectedItem is RenderApi
-                && build.SelectedItem is RuntimeBuild) {
+            if (path.Length > 0 && api.SelectedItem is RenderApi && build.SelectedItem is RuntimeBuild) {
                 plan = InstallationPlanner.CreatePlan(state, Result());
                 notice = new(plan.Describe(), plan.Conflict != null);
-            } else {
-                notice = InstallationInspection.InspectExistingInstallation(
-                    path,
-                    api.SelectedItem as RenderApi?,
-                    managedLinks,
-                    includePaths: false);
+            } else if (PortableExecutable.GetValidatedGamePath(path) is { } executablePath) {
+                notice = InstallationInspection.InspectDirectory(Path.GetDirectoryName(executablePath)!,
+                    api.SelectedItem as RenderApi?, managedLinks, file => new GameFileInspection(file));
             }
-        } catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or
-            ArgumentException or Win32Exception) {
+        } catch (Exception error) when (LocalFiles.IsPathError(error)
+            || error is InvalidDataException or Win32Exception) {
             notice = new("Cannot review this installation. " + error.Message, true);
         }
 
-        if (ReviewedPlan?.Fingerprint != plan?.Fingerprint)
+        if (ReviewedPlan?.Matches(plan) != true)
             replaceConfirmation.Checked = false;
 
         ReviewedPlan = plan;
@@ -305,7 +293,7 @@ internal sealed class GameDialog : Form {
     protected override void OnFormClosing(FormClosingEventArgs e) {
         base.OnFormClosing(e);
         if (!e.Cancel)
-            CancelApiDetection();
+            detectionCancellation?.Cancel();
     }
 
     protected override bool ProcessDialogKey(Keys keyData) {
@@ -317,7 +305,7 @@ internal sealed class GameDialog : Form {
 
     protected override void Dispose(bool disposing) {
         if (disposing) {
-            CancelApiDetection();
+            detectionCancellation?.Cancel();
             confirmationFont?.Dispose();
         }
         base.Dispose(disposing);

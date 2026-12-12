@@ -10,7 +10,7 @@ public enum RuntimeBuild {
     FullAddon
 }
 
-public sealed class RuntimeService(Downloads downloads) {
+public static class RuntimeService {
     public static readonly string[] PayloadFiles =
         ["ReShade32.dll", "ReShade64.dll", "ReShade32.json", "ReShade64.json"];
     internal static IReadOnlyList<RuntimeBuild> Builds { get; } = Array.AsReadOnly(Enum.GetValues<RuntimeBuild>());
@@ -20,26 +20,42 @@ public sealed class RuntimeService(Downloads downloads) {
     private static readonly Regex InstallerLink = new(
         """href\s*=\s*["'](?<url>(?:https://(?:www\.)?reshade\.me)?/downloads/ReShade_""" +
         """Setup_(?<version>[0-9]+\.[0-9]+\.[0-9]+)(?<addon>_Addon)?\.exe)["']""",
-        RegexOptions.IgnoreCase);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    private static Dictionary<RuntimeBuild, (string Url, string Version)> Discover(string html) {
-        var result = new Dictionary<RuntimeBuild, (string Url, string Version)>();
+    internal static async Task<Version> CheckAsync(Downloads downloads, CancellationToken cancellationToken) {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        var release = await DiscoverAsync(downloads, deadline.Token);
+        return Version.Parse(release.Version);
+    }
+
+    internal static async Task<(string Version, Dictionary<RuntimeBuild, string> Installers)> DiscoverAsync(
+        Downloads downloads, CancellationToken cancellationToken) =>
+        Discover(await downloads.TextAsync(OfficialSite.AbsoluteUri, cancellationToken).ConfigureAwait(false));
+
+    internal static (string Version, Dictionary<RuntimeBuild, string> Installers) Discover(string html) {
+        var installers = new Dictionary<RuntimeBuild, string>();
+        string? version = null;
         foreach (Match match in InstallerLink.Matches(html)) {
             RuntimeBuild build = match.Groups["addon"].Success ? RuntimeBuild.FullAddon : RuntimeBuild.Standard;
             string url = new Uri(OfficialSite, match.Groups["url"].Value).AbsoluteUri;
-            if (result.TryGetValue(build, out var prior) && prior.Url != url)
+            if (installers.TryGetValue(build, out string? prior) && prior != url)
                 throw new InvalidDataException("Ambiguous official ReShade download links.");
 
-            result[build] = (url, match.Groups["version"].Value);
+            version ??= match.Groups["version"].Value;
+            if (version != match.Groups["version"].Value)
+                throw new InvalidDataException("Standard and add-on releases do not match.");
+
+            installers[build] = url;
         }
 
-        if (result.Count != 2) {
+        if (installers.Count != Builds.Count || !Version.TryParse(version, out _)) {
             throw new InvalidDataException(
                 "The official download page did not provide separate Standard and " +
                 $"{DisplayNames.For(RuntimeBuild.FullAddon)} installers.");
         }
 
-        return result;
+        return (version, installers);
     }
 
     public static string ValidatePayload(string directory, RuntimeBuild expectedBuild) {
@@ -69,7 +85,8 @@ public sealed class RuntimeService(Downloads downloads) {
                 throw new InvalidDataException("32-bit and 64-bit ReShade versions do not match.");
 
             version = current;
-            using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, stem + ".json")));
+            string json = ConfigurationService.ReadConfigurationText(Path.Combine(directory, stem + ".json"));
+            using var manifest = JsonDocument.Parse(json);
             JsonElement layer = manifest.RootElement.GetProperty("layer");
             string? library = layer.GetProperty("library_path").GetString()?.Replace('\\', '/');
             if (layer.GetProperty("name").GetString() != "VK_LAYER_reshade"
@@ -83,26 +100,8 @@ public sealed class RuntimeService(Downloads downloads) {
 
     internal static string? ProductVersion(FileVersionInfo file) => file.ProductVersion?.Split('+', 2)[0];
 
-    internal async Task<string?> StageAsync(
-        string staging,
-        IProgress<string>? progress,
-        CancellationToken cancellationToken) {
-        var links = Discover(await downloads.TextAsync(OfficialSite.AbsoluteUri, cancellationToken));
-        string version = links[RuntimeBuild.Standard].Version;
-        if (links[RuntimeBuild.FullAddon].Version != version)
-            throw new InvalidDataException("Standard and add-on releases do not match.");
-
-        foreach ((RuntimeBuild build, var link) in links) {
-            string installer = Path.Combine(staging, build + ".exe");
-            await downloads.FileAsync(link.Url, installer, progress, cancellationToken, SafeArchive.MaximumInstallerBytes);
-            SafeArchive.ExtractInstaller(installer, BuildDirectory(staging, build), cancellationToken);
-        }
-
-        progress?.Report("Validating and deploying both runtime builds\u2026");
-        return version;
-    }
-
-    internal static string BuildDirectory(string staging, RuntimeBuild build) => Path.Combine(staging, build.ToString());
+    internal static string BuildDirectory(string staging, RuntimeBuild build) =>
+        Path.Combine(staging, build.ToString());
 
     public static void Deploy(
         string staging,
@@ -124,13 +123,8 @@ public sealed class RuntimeService(Downloads downloads) {
                 cancellationToken.ThrowIfCancellationRequested();
                 string incoming = Path.Combine(source, name);
                 string target = Path.Combine(destination, name);
-                LocalFiles.CheckParents(target);
-                if (LocalFiles.Link(target) != null)
-                    throw new IOException("Central runtime file is a symbolic link: " + target);
-
-                bool exists = File.Exists(target);
-                if (exists && (File.GetAttributes(target) & FileAttributes.ReparsePoint) != 0)
-                    throw new IOException("Central runtime file is a reparse point: " + target);
+                bool exists = LocalFiles.RequireRegularFileIfPresent(target,
+                    "Central runtime path is not a regular file: " + target);
 
                 string incomingHash = LocalFiles.Hash(incoming, cancellationToken);
                 string? currentHash = exists ? LocalFiles.Hash(target, cancellationToken) : null;
@@ -150,29 +144,45 @@ public sealed class RuntimeService(Downloads downloads) {
 
 public sealed class RuntimeInstaller(CentralStorage storage, VulkanService vulkan, Downloads downloads) {
     public Task UpdateRuntimeAsync(IProgress<string>? progress, CancellationToken cancellationToken) =>
-        DeployAsync("Update official ReShade runtimes",
-            staging => new RuntimeService(downloads).StageAsync(staging, progress, cancellationToken), cancellationToken);
+        DeployAsync(null, progress, cancellationToken);
 
     public Task ImportRuntimeAsync(
         string standardInstaller,
         string addonInstaller,
         CancellationToken cancellationToken) =>
-        DeployAsync("Import official ReShade installers", staging => {
-            Extract(standardInstaller, RuntimeBuild.Standard);
-            Extract(addonInstaller, RuntimeBuild.FullAddon);
-            return Task.FromResult<string?>(null);
+        DeployAsync((standardInstaller, addonInstaller), null, cancellationToken);
 
-            void Extract(string installer, RuntimeBuild build) =>
-                SafeArchive.ExtractInstaller(installer, RuntimeService.BuildDirectory(staging, build), cancellationToken);
-        }, cancellationToken);
-
-    private Task DeployAsync(string description, Func<string, Task<string?>> stage, CancellationToken cancellationToken) =>
-        storage.ChangeAsync(description, async (updatedState, transaction) => {
+    private Task DeployAsync(
+        (string Standard, string Addon)? imports,
+        IProgress<string>? progress,
+        CancellationToken cancellationToken) {
+        string description = imports == null
+            ? "Update official ReShade runtimes" : "Import official ReShade installers";
+        return storage.ChangeAsync(description, async (updatedState, transaction) => {
             using var staging = new StagingDirectory(storage.Store, storage.ReportWarning);
-            string? officialVersion = await stage(staging.Path);
+            void Extract(RuntimeBuild build, string path) =>
+                SafeArchive.ExtractInstaller(path, RuntimeService.BuildDirectory(staging.Path, build),
+                    cancellationToken);
 
+            string? officialVersion = null;
+            if (imports is { } files) {
+                Extract(RuntimeBuild.Standard, files.Standard);
+                Extract(RuntimeBuild.FullAddon, files.Addon);
+            } else {
+                var release = await RuntimeService.DiscoverAsync(downloads, cancellationToken);
+                officialVersion = release.Version;
+                foreach ((RuntimeBuild build, string url) in release.Installers) {
+                    string path = Path.Combine(staging.Path, build + ".exe");
+                    await downloads.FileAsync(url, path, progress, cancellationToken,
+                        SafeArchive.MaximumInstallerBytes);
+                    Extract(build, path);
+                }
+            }
+
+            progress?.Report("Validating and deploying both runtime builds\u2026");
             RuntimeService.Deploy(staging.Path, updatedState, transaction, cancellationToken, officialVersion);
             if (updatedState.VulkanManaged)
                 vulkan.RefreshDeployedLayers(updatedState, transaction, cancellationToken);
         }, cancellationToken);
+    }
 }

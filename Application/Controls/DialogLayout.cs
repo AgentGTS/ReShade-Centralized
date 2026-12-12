@@ -158,9 +158,8 @@ internal static class DialogLayout {
         return buttons;
     }
 
-    public static Button Buttons(TableLayoutPanel table, Form form, string accept) {
+    public static void Buttons(TableLayoutPanel table, Form form, string accept) {
         Row(table, "", Buttons(form, accept));
         DarkTheme.Apply(form);
-        return (Button)form.AcceptButton!;
     }
 }

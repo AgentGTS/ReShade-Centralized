@@ -26,26 +26,20 @@ public static class ConfigurationService {
     internal static string? ReadSelectedPreset(string path, string gameDirectory) =>
         SelectedPreset(ReadConfiguration(path), gameDirectory);
 
-    public static IEnumerable<string> LocalSearchPaths(GameProfile game, bool textures) {
-        if (string.IsNullOrWhiteSpace(game.Executable))
-            yield break;
-
-        string path = Path.Combine(Path.GetDirectoryName(game.Executable)!, "reshade-shaders",
-            textures ? "Textures" : "Shaders");
+    internal static IEnumerable<string> LocalSearchPaths(string directory, string folder) {
+        string path = Path.Combine(directory, "reshade-shaders", folder);
         if (Directory.Exists(path))
-            yield return Path.Combine(path, "**");
+            yield return path;
     }
 
     private static (List<string> Shaders, List<string> Textures) SearchPaths(
         ManagerState state, CancellationToken cancellationToken = default) {
         var shaders = new List<string>();
         var textures = new List<string>();
-        string shaderRoot = state.Paths.Shaders;
-        string textureRoot = state.Paths.Textures;
         foreach (InstalledPackage package in state.Packages.OrderBy(package => package.Id, StringComparer.Ordinal)) {
             cancellationToken.ThrowIfCancellationRequested();
-            AddIfPresent(shaderRoot, package.Id, shaders);
-            AddIfPresent(textureRoot, package.Id, textures);
+            AddIfPresent(state.Paths.Shaders, package.Id, shaders);
+            AddIfPresent(state.Paths.Textures, package.Id, textures);
         }
 
         return (shaders, textures);
@@ -53,19 +47,8 @@ public static class ConfigurationService {
         static void AddIfPresent(string root, string packageId, List<string> paths) {
             string directory = ShaderFiles.PackageDirectory(root, packageId);
             if (Directory.Exists(directory))
-                paths.Add(Path.Combine(directory, "**"));
+                paths.Add(directory);
         }
-    }
-
-    private static string ManagedList(IEnumerable<string> existing, IEnumerable<string> desired) {
-        string[] desiredPaths = desired.ToArray();
-        var recursiveRoots = desiredPaths
-            .Where(path => path.EndsWith(Path.DirectorySeparatorChar + "**"))
-            .Select(path => path[..^3])
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var customPaths = existing.Where(path => path.Length > 0 && !recursiveRoots.Contains(path.TrimEnd('\\', '/')));
-
-        return IniDocument.Join(desiredPaths.Concat(customPaths).Distinct(StringComparer.OrdinalIgnoreCase));
     }
 
     public static void Update(
@@ -102,65 +85,60 @@ public static class ConfigurationService {
             throw new InvalidDataException("The game profile must be inside central storage.");
         LocalFiles.ContainedPath(state.Paths.Profiles, game.Directory);
         string path = ConfigPath(game);
-        CheckProfileFile(path);
         string preset = DefaultPresetPath(game);
-        CheckProfileFile(preset);
-        byte[]? original = File.Exists(path) ? ReadConfigurationBytes(path) : null;
-        string? expectedHash = original == null ? null : LocalFiles.HashBytes(original);
-        string text = original == null ? "" : ReadConfigurationText(original);
-        var document = new IniDocument(initialText ?? text);
-        string originalBase = BasePath(document, Path.GetDirectoryName(game.Executable)!);
+        bool hasPreset = CheckProfileFile(preset);
+        byte[]? original = CheckProfileFile(path) ? ReadConfigurationBytes(path) : null;
+        if (initialText != null && original != null)
+            throw new IOException("The profile already has a configuration. Review it before importing another.");
+
+        var document = original == null ? new IniDocument(initialText ?? "") : ParseConfiguration(original);
+        string directory = Path.GetDirectoryName(game.Executable)!;
+        string originalBase = BasePath(document, directory);
 
         string? presetPaths = document.Get("GENERAL", "PresetPath");
-        if (presetPaths != null) {
+        if (initialText != null || string.IsNullOrWhiteSpace(presetPaths))
+            document.Set("GENERAL", "PresetPath", IniDocument.Join([preset]));
+        else
             document.Set("GENERAL", "PresetPath", IniDocument.Join(IniDocument.Split(presetPaths)
                 .Select(presetPath => ResolvePath(presetPath, originalBase))));
-        }
 
         string? addonPath = IniDocument.Split(document.Get("ADDON", "AddonPath")).FirstOrDefault();
         if (addonPath != null)
             document.Set("ADDON", "AddonPath", IniDocument.Join([ResolvePath(addonPath, originalBase)]));
 
         document.Set("INSTALL", "BasePath", IniDocument.Join([game.Directory]));
-        foreach (bool textures in new[] { false, true }) {
-            string key = textures ? "TextureSearchPaths" : "EffectSearchPaths";
-            IEnumerable<string> existing = IniDocument.Split(document.Get("GENERAL", key))
-                .Select(searchPath => ResolvePath(searchPath, originalBase));
-            if (removedSearchRoots != null) {
-                existing = existing.Where(search =>
-                    string.IsNullOrWhiteSpace(search) || !removedSearchRoots.Any(root =>
-                        LocalFiles.Same(search.TrimEnd('\\', '/', '*'), root)
-                        || search.StartsWith(root.TrimEnd('\\', '/') + Path.DirectorySeparatorChar,
-                            StringComparison.OrdinalIgnoreCase)));
-            }
-            List<string> central = textures ? searchPaths.Textures : searchPaths.Shaders;
-            document.Set("GENERAL", key, ManagedList(existing, central.Concat(LocalSearchPaths(game, textures))));
-        }
+        SetSearchPaths("EffectSearchPaths", "Shaders", searchPaths.Shaders);
+        SetSearchPaths("TextureSearchPaths", "Textures", searchPaths.Textures);
         string cache = Path.Combine(game.Directory, "Cache");
         document.Set("GENERAL", "IntermediateCachePath", IniDocument.Join([cache]));
-        if (!File.Exists(preset)
+        if (!hasPreset
             && !transaction.WriteTextIfAbsent(preset, "PreprocessorDefinitions=\nTechniques=\nTechniqueSorting=\n"))
             throw new IOException("The default preset appeared during this operation; it was preserved: " + preset);
 
-        string? selectedPreset = document.Get("GENERAL", "PresetPath");
-        bool resetPreset = initialText != null || string.IsNullOrWhiteSpace(selectedPreset);
-        if (resetPreset)
-            document.Set("GENERAL", "PresetPath", IniDocument.Join([preset]));
-
         string screenshots = LocalFiles.Contained(state.Paths.Screenshots, game.Id);
-        LocalFiles.CheckDirectory(cache);
-        LocalFiles.CheckDirectory(screenshots);
-        Directory.CreateDirectory(cache);
-        Directory.CreateDirectory(screenshots);
+        LocalFiles.CreateDirectory(cache);
+        LocalFiles.CreateDirectory(screenshots);
         document.Set("SCREENSHOT", "SavePath", IniDocument.Join([screenshots]));
         document.SetDefault("INPUT", "KeyOverlay", "36,0,0,0");
         document.SetDefault("GENERAL", "PerformanceMode", "0");
         document.SetDefault("GENERAL", "PresetTransitionDuration", "1000");
-        bool saved = expectedHash == null
+        bool saved = original == null
             ? transaction.WriteTextIfAbsent(path, document.ToString())
-            : transaction.RewriteIfUnchanged(path, expectedHash, document.ToString());
+            : transaction.RewriteIfUnchanged(path, LocalFiles.HashBytes(original), document.ToString());
         if (!saved)
             throw new IOException("The profile configuration changed during this operation; it was preserved: " + path);
+
+        void SetSearchPaths(string key, string folder, List<string> central) {
+            string[] managed = [.. central, .. LocalSearchPaths(directory, folder)];
+            var roots = managed.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var custom = IniDocument.Split(document.Get("GENERAL", key))
+                .Select(path => ResolvePath(path, originalBase))
+                .Where(path => !string.IsNullOrWhiteSpace(path) && !roots.Contains(path.TrimEnd('\\', '/')))
+                .Where(path => removedSearchRoots == null || !removedSearchRoots.Any(root =>
+                    LocalFiles.Same(path.TrimEnd('\\', '/', '*'), root) || LocalFiles.IsBelow(path, root)));
+            var all = managed.Select(root => Path.Combine(root, "**")).Concat(custom);
+            document.Set("GENERAL", key, IniDocument.Join(all.Distinct(StringComparer.OrdinalIgnoreCase)));
+        }
     }
 
     internal static byte[] ReadConfigurationBytes(string path) {
@@ -199,7 +177,7 @@ public static class ConfigurationService {
 
     internal static IniDocument ParseConfiguration(byte[] contents) => new(ReadConfigurationText(contents));
 
-    private static void CheckProfileFile(string path) => LocalFiles.RequireRegularFileIfPresent(path,
+    private static bool CheckProfileFile(string path) => LocalFiles.RequireRegularFileIfPresent(path,
         "A profile configuration or default preset must be a regular file: " + path);
 
     private static string ResolvePath(string path, string directory) =>

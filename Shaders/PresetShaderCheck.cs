@@ -32,15 +32,12 @@ public static class PresetShaderCheck {
         }
 
         var descriptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach ((string effect, Dictionary<string, (string Name, bool Recorded)> packages) in sources) {
+        foreach (var (effect, packages) in sources) {
             cancellationToken.ThrowIfCancellationRequested();
-            var ordered = packages.OrderBy(package => package.Value.Name, StringComparer.OrdinalIgnoreCase)
-                .ThenBy(package => package.Key, StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-            string[] recorded = ordered.Where(package => package.Value.Recorded)
-                .Select(package => package.Value.Name).ToArray();
-            string[] possible = ordered.Where(package => !package.Value.Recorded)
-                .Select(package => package.Value.Name).ToArray();
+            string[] Names(bool recorded) => packages.Values.Where(package => package.Recorded == recorded)
+                .Select(package => package.Name).Order(StringComparer.OrdinalIgnoreCase).ToArray();
+            string[] recorded = Names(true);
+            string[] possible = Names(false);
 
             if (recorded.Length > 0) {
                 string label = recorded.Length == 1 ? "Recorded in installed package: " :
@@ -84,7 +81,11 @@ public static class PresetShaderCheck {
         IReadOnlySet<string> installedEffects,
         CancellationToken cancellationToken) {
         cancellationToken.ThrowIfCancellationRequested();
-        IniDocument config = IniDocument.Read(ConfigurationService.ConfigPath(game));
+        string configPath = ConfigurationService.ConfigPath(game);
+        if (!File.Exists(configPath))
+            return ([], []);
+
+        IniDocument config = ConfigurationService.ReadConfiguration(configPath);
         string? presetPath = ConfigurationService.SelectedPreset(config, game.Directory);
         if (presetPath == null) {
             if (IniDocument.Split(config.Get("GENERAL", "PresetPath")).Any(path => !string.IsNullOrWhiteSpace(path)))
@@ -93,7 +94,7 @@ public static class PresetShaderCheck {
             return ([], []);
         }
 
-        var preset = new IniDocument(File.ReadAllText(presetPath));
+        IniDocument preset = ConfigurationService.ReadConfiguration(presetPath);
         var missing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var unknown = new List<string>();
         foreach (string entry in IniDocument.Split(preset.Get("", "Techniques"))) {
@@ -110,28 +111,24 @@ public static class PresetShaderCheck {
             }
         }
 
-        string[] unresolved = ExcludeGameLocalEffects(game, config,
-            missing.Order(StringComparer.OrdinalIgnoreCase).ToArray(), cancellationToken);
-        return (unresolved, unknown.Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
+        ExcludeGameLocalEffects(game, config, missing, cancellationToken);
+        return (missing.Order(StringComparer.OrdinalIgnoreCase).ToArray(),
+            unknown.Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
     }
 
-    private static string[] ExcludeGameLocalEffects(
+    private static void ExcludeGameLocalEffects(
         GameProfile game,
         IniDocument config,
-        string[] missing,
+        HashSet<string> missing,
         CancellationToken cancellationToken) {
-        if (missing.Length == 0 || !Path.IsPathFullyQualified(game.Executable))
-            return missing;
-
-        string? gameDirectory = Path.GetDirectoryName(Path.GetFullPath(game.Executable));
-        if (gameDirectory == null)
-            return missing;
+        if (missing.Count == 0 || !Path.IsPathFullyQualified(game.Executable)
+            || Path.GetDirectoryName(Path.GetFullPath(game.Executable)) is not { } gameDirectory)
+            return;
 
         string? configuredBase = IniDocument.Split(config.Get("INSTALL", "BasePath")).FirstOrDefault();
         string baseDirectory = string.IsNullOrWhiteSpace(configuredBase)
             ? game.Directory
             : Path.GetFullPath(Environment.ExpandEnvironmentVariables(configuredBase), game.Directory);
-        var unresolved = missing.ToHashSet(StringComparer.OrdinalIgnoreCase);
         var searched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (string search in IniDocument.Split(config.Get("GENERAL", "EffectSearchPaths"))) {
@@ -139,32 +136,23 @@ public static class PresetShaderCheck {
             if (string.IsNullOrWhiteSpace(search))
                 continue;
 
-            string path;
             try {
-                path = Path.GetFullPath(Environment.ExpandEnvironmentVariables(search), baseDirectory);
-            } catch (Exception error) when (error is ArgumentException or NotSupportedException or IOException) {
-                continue;
-            }
+                string path = Path.GetFullPath(Environment.ExpandEnvironmentVariables(search), baseDirectory);
+                bool recursive = Path.GetFileName(path) == "**";
+                string directory = recursive ? Path.GetDirectoryName(path)! : path;
+                if ((!LocalFiles.Same(directory, gameDirectory) && !LocalFiles.IsBelow(directory, gameDirectory))
+                    || !searched.Add(path) || !Directory.Exists(directory))
+                    continue;
 
-            bool recursive = Path.GetFileName(path) == "**";
-            string directory = recursive ? Path.GetDirectoryName(path)! : path;
-            if ((!LocalFiles.Same(directory, gameDirectory) && !LocalFiles.IsBelow(directory, gameDirectory))
-                || !searched.Add(path)
-                || !Directory.Exists(directory))
-                continue;
-
-            try {
                 foreach (string effect in GameLocalEffects(directory, recursive, cancellationToken)) {
-                    unresolved.Remove(effect);
-                    if (unresolved.Count == 0)
-                        return [];
+                    missing.Remove(effect);
+                    if (missing.Count == 0)
+                        return;
                 }
-            } catch (Exception error) when (error is IOException or UnauthorizedAccessException or
-                System.Security.SecurityException) {
+            } catch (Exception error) when (LocalFiles.IsPathError(error)) {
+                // Continue with the remaining game-local search paths.
             }
         }
-
-        return missing.Where(unresolved.Contains).ToArray();
     }
 
     private static IEnumerable<string> GameLocalEffects(
@@ -191,8 +179,7 @@ public static class PresetShaderCheck {
 
             try {
                 return new GameFileInspection(entry.ToFullPath()).HasFileTarget;
-            } catch (Exception error) when (error is IOException or UnauthorizedAccessException or
-                System.Security.SecurityException) {
+            } catch (Exception error) when (LocalFiles.IsPathError(error)) {
                 return false;
             }
         }
@@ -202,10 +189,7 @@ public static class PresetShaderCheck {
         path.EndsWith(".fx", StringComparison.OrdinalIgnoreCase)
         || path.EndsWith(".addonfx", StringComparison.OrdinalIgnoreCase);
 
-    private static string EffectName(string path) {
-        string normalized = path.Trim().Replace('\\', '/');
-        return normalized[(normalized.LastIndexOf('/') + 1)..];
-    }
+    private static string EffectName(string path) => Path.GetFileName(path.Trim());
 
     public static string GetWarning(
         GameProfile game,
@@ -220,8 +204,7 @@ public static class PresetShaderCheck {
                     "Selected preset references effects missing from central packages and game-local search paths:\n" +
                     string.Join("\n", missing.Select(effect =>
                         effect + " \u2014 " +
-                        (packageSources != null && packageSources.TryGetValue(EffectName(effect), out string? source)
-                            ? source : "Package unknown"))));
+                        (packageSources?.GetValueOrDefault(EffectName(effect)) ?? "Package unknown"))));
             }
 
             if (unknown.Length > 0) {
@@ -230,7 +213,7 @@ public static class PresetShaderCheck {
             }
 
             return string.Join("\n\n", warnings);
-        } catch (Exception error) when (LocalFiles.IsPathError(error)) {
+        } catch (Exception error) when (error is InvalidDataException || LocalFiles.IsPathError(error)) {
             return "Unable to check the selected preset: " + error.Message;
         }
     }

@@ -37,9 +37,8 @@ public sealed partial class MainForm : Form {
     private bool IsFormUnavailable => IsDisposed || Disposing;
     private bool IsClosing => closeAfterOperation || IsFormUnavailable;
 
-    public MainForm(string applicationDirectory) {
-        var registry = new WindowsLayerRegistry();
-        storage = new(StateStore.ForApplication(applicationDirectory), registry);
+    public MainForm(string applicationDirectory, ILayerRegistry registry) {
+        storage = new(new StateStore(applicationDirectory), registry);
         vulkan = new(registry);
         games = new(storage, vulkan);
         runtimes = new(storage, vulkan, downloads);
@@ -97,12 +96,15 @@ public sealed partial class MainForm : Form {
         root.Controls.Add(footer);
 
         cancelButton.Click += async (_, _) => {
-            if (CanRetryStorage && operationCancellation == null)
-                await InitializeAsync();
+            if (operationCancellation == null && !storageReady)
+                await LoadStorageAsync();
             else
                 operationCancellation?.Cancel();
         };
-        chooseStorageButton.Click += async (_, _) => await ChooseStorageAsync();
+        chooseStorageButton.Click += async (_, _) => {
+            if (ShowStorageSetup() is { } folder)
+                await LoadStorageAsync(folder);
+        };
         BuildGames();
         BuildPackages();
         BuildSettings();
@@ -113,34 +115,39 @@ public sealed partial class MainForm : Form {
         activity.SetRowSpan(activityLog, 3);
         BuildCredits();
         tabs.SelectedIndexChanged += OnSelectedTabChanged;
-        Shown += async (_, _) => await InitializeAsync();
+        Shown += async (_, _) => await LoadStorageAsync();
 
         FormClosing += CloseWhenIdle;
-        FormClosed += (_, _) => {
-            Icon?.Dispose();
-            storage.Dispose();
-            downloads.Dispose();
-            shutdownDeadline.Dispose();
-        };
         DarkTheme.Apply(this);
-        SetStorageControlsLocked(true);
+        UpdateOperationControls(starting: true);
         statusLabel.Text = StorageLoadingIndicator.Description;
         storageLoading.BeginLoading();
     }
 
-    private void OnSelectedTabChanged(object? sender, EventArgs e) {
+    protected override void Dispose(bool disposing) {
+        if (disposing) {
+            gameWarningRefreshCancellation?.Cancel();
+            runtimeUpdateCancellation?.Cancel();
+            runtimeUpdateToolTip.Dispose();
+            shutdownDeadline.Dispose();
+            downloads.Dispose();
+            storage.Dispose();
+            Icon?.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
+    private async void OnSelectedTabChanged(object? sender, EventArgs e) {
         if (tabs.SelectedIndex == GamesTabIndex) {
-            RefreshAsync(RefreshGameWarningsAsync);
+            await RefreshGameWarningsAsync();
             return;
         }
 
         gameWarningRefreshCancellation?.Cancel();
         if (tabs.SelectedIndex == SettingsTabIndex)
-            RefreshAsync(RefreshVulkanStatusAsync);
+            await RefreshVulkanStatusAsync();
         else if (tabs.SelectedIndex == CreditsTabIndex)
             RefreshCredits();
-
-        static async void RefreshAsync(Func<Task> refresh) => await refresh();
     }
 
     private void ShowHelp() {

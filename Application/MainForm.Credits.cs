@@ -20,9 +20,8 @@ public sealed partial class MainForm {
             NoticeResource("ReShadeCentralized.ReleaseNotices.txt", BuiltInNoticePrefix + "DotNet-MIT.txt"))
     ];
 
-    private List<CreditSource> creditDocuments = [];
+    private ManagerState? creditsState;
     private bool refreshingCredits;
-    private (string? Key, string Text) displayedCredit = (null, "");
 
     private readonly ListBox creditSources = new() {
         Dock = DockStyle.Fill,
@@ -64,8 +63,13 @@ public sealed partial class MainForm {
 
     private void RefreshCredits() {
         const string noticesPrefix = "shaders/_notices/";
-        var documents = new List<CreditSource>(embeddedCredits);
         ManagerState? state = storage.State;
+        if (creditSources.Items.Count > 0 && ReferenceEquals(state, creditsState)) {
+            ShowSelectedCredit();
+            return;
+        }
+
+        var documents = new List<CreditSource>(embeddedCredits);
         foreach (InstalledPackage package in state?.Packages ?? []) {
             string[] notices = package.Files.Keys
                 .Where(key => key.StartsWith(noticesPrefix, StringComparison.OrdinalIgnoreCase))
@@ -80,37 +84,27 @@ public sealed partial class MainForm {
                 $"{package.Name}\n{package.Repository}\n{package.DownloadUrl}\n\n{detail}"
                     .ReplaceLineEndings(Environment.NewLine)));
 
-            if (notices.Length == 0)
-                continue;
-
-            string packageDirectory = ShaderFiles.PackageDirectory(state!.Paths.Shaders, package.Id);
             foreach (string notice in notices) {
-                string path = LocalFiles.Contained(packageDirectory, notice["shaders/".Length..]);
                 documents.Add(new(packageKey + "/" + notice, package.Name + ": " +
-                    notice[noticesPrefix.Length..], () => ReadCreditFile(path)));
+                    notice[noticesPrefix.Length..], () => ReadCreditFile(
+                        new ShaderFiles.PackageFolders(state!.Paths, package.Id).Resolve(notice))));
             }
         }
 
-        creditDocuments = documents;
-        if (!creditSources.Items.Cast<CreditSource>().Select(source => (source.Key, source.Name))
-            .SequenceEqual(documents.Select(source => (source.Key, source.Name)))) {
-            refreshingCredits = true;
-            try {
-                ListViewport.Replace(creditSources, documents.ToArray(), source => source.Key, StringComparer.Ordinal,
-                    missingSelection: 0);
-            } finally {
-                refreshingCredits = false;
-            }
+        refreshingCredits = true;
+        try {
+            ListViewport.Replace(creditSources, documents.ToArray(), source => source.Key, StringComparer.Ordinal,
+                missingSelection: 0);
+            creditsState = state;
+        } finally {
+            refreshingCredits = false;
         }
 
         ShowSelectedCredit();
     }
 
     private static string ReadCreditFile(string path) {
-        LocalFiles.CheckParents(path);
-        if (LocalFiles.Link(path) != null)
-            throw new IOException("The notice was replaced by a symbolic link: " + path);
-
+        LocalFiles.RequireRegularFileIfPresent(path, "The notice must be a regular file: " + path);
         using FileStream file = File.OpenRead(path);
         if (file.Length > 8 * 1024 * 1024)
             return "This notice exceeds the display limit. Read the original file at:\r\n" + path;
@@ -123,20 +117,16 @@ public sealed partial class MainForm {
         if (refreshingCredits)
             return;
 
-        int index = creditSources.SelectedIndex;
-        CreditSource? source = index >= 0 ? creditDocuments[index] : null;
         string text;
         try {
-            text = source?.Read() ?? "";
-        } catch (Exception error) when (error is IOException or UnauthorizedAccessException) {
+            text = creditSources.SelectedItem is CreditSource source ? source.Read() : "";
+        } catch (Exception error) when (error is InvalidDataException || LocalFiles.IsPathError(error)) {
             text = "Cannot read this notice: " + error.Message;
         }
 
-        var display = (source?.Key, text);
-        if (display == displayedCredit)
+        if (licenseText.Text == text)
             return;
 
-        displayedCredit = display;
         licenseText.Text = text;
         licenseText.Select(0, 0);
     }

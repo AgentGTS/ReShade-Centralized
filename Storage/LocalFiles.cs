@@ -19,9 +19,7 @@ public static class LocalFiles {
 
     internal static string HashBytes(ReadOnlySpan<byte> bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 
-    public static string Hash(string path) => Hash(path, CancellationToken.None);
-
-    public static string Hash(string path, CancellationToken cancellationToken) {
+    public static string Hash(string path, CancellationToken cancellationToken = default) {
         using FileStream stream = File.OpenRead(path);
         string hash = HashChunks(stream, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
@@ -40,6 +38,7 @@ public static class LocalFiles {
 
         return Convert.ToHexString(hash.GetHashAndReset());
     }
+
     public static string? Link(string path) => new FileInfo(path).LinkTarget;
 
     public static bool Exists(string path) => File.Exists(path) || Link(path) != null;

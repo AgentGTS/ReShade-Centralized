@@ -62,9 +62,13 @@ internal static class StateMigration {
             NormalizeGame(game, paths, changes);
         }
 
+        var packageFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (JsonNode? entry in (JsonArray)document["Packages"]!) {
             JsonObject package = entry as JsonObject ??
                 throw new InvalidDataException("A shader package record is not an object.");
+            string id = Text(package, "Id");
+            if (!packageFolders.Add(ShaderFiles.PackageDirectory(paths.Shaders, id)))
+                throw new InvalidDataException("Multiple packages use the same shader folder: " + id);
             Ensure<JsonObject>(package, "Files", changes);
         }
 
@@ -81,6 +85,9 @@ internal static class StateMigration {
 
         if (!Enum.IsDefined(state.VulkanBuild))
             throw new InvalidDataException("Storage contains an unknown Vulkan runtime build.");
+
+        foreach (GameProfile game in state.Games)
+            RecoverLinks(paths, game, changes);
 
         int gameCount = state.Games.Count;
 
@@ -174,40 +181,33 @@ internal static class StateMigration {
                 "Recovered the executable architecture for " + displayName + ".");
         }
 
-        GameProfile parsed = game.Deserialize<GameProfile>(ManagerState.Json)!;
+        if (game["Api"] == null || game["Build"] == null || game["Architecture"] == null)
+            throw new InvalidDataException("Restore the graphics API, build and architecture for " + displayName + ".");
+    }
 
-        if (game["Api"] == null
-            || game["Build"] == null
-            || game["Architecture"] == null
-            || !parsed.HasDefinedRenderSettings()) {
-            throw new InvalidDataException("Restore the graphics API, build and architecture settings for " +
-                displayName + ".");
-        }
+    private static void RecoverLinks(CentralPaths paths, GameProfile game, List<string> changes) {
+        if (!game.HasDefinedRenderSettings())
+            throw new InvalidDataException("Unknown graphics API, build or architecture for " + game.Name + ".");
 
-        OwnedLink[] expected = GameFiles.ExpectedLinks(paths, parsed).ToArray();
-
+        OwnedLink[] expected = GameFiles.ExpectedLinks(paths, game).ToArray();
         var recordedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (JsonNode? entry in links) {
-            JsonObject recorded = entry as JsonObject ??
-                throw new InvalidDataException("A managed link record is invalid.");
-            string path = Text(recorded, "Path");
-            if (!Path.IsPathFullyQualified(path) || !recordedPaths.Add(Path.GetFullPath(path)))
+        for (int i = 0; i < game.Links.Count; i++) {
+            OwnedLink link = game.Links[i];
+            if (string.IsNullOrEmpty(link?.Path) || !Path.IsPathFullyQualified(link.Path)
+                || !recordedPaths.Add(Path.GetFullPath(link.Path)))
                 throw new InvalidDataException("A managed link has an invalid or duplicate file path.");
 
-            string target = Text(recorded, "Target");
-            if (target.Length == 0
-                && expected.SingleOrDefault(link => LocalFiles.Same(link.Path, path)) is { } known) {
-                target = known.Target;
-                Repair(recorded, "Target", target, changes, "Recovered the managed target for " + path + ".");
-            }
-
-            if (!Path.IsPathFullyQualified(target))
-                throw new InvalidDataException("A managed link target cannot be recovered: " + path);
+            if (string.IsNullOrEmpty(link.Target)
+                && expected.SingleOrDefault(item => LocalFiles.Same(item.Path, link.Path)) is { } known) {
+                game.Links[i] = link with { Target = known.Target };
+                changes.Add("Recovered the managed target for " + link.Path + ".");
+            } else if (string.IsNullOrEmpty(link.Target) || !Path.IsPathFullyQualified(link.Target))
+                throw new InvalidDataException("A managed link target cannot be recovered: " + link.Path);
         }
 
         foreach (OwnedLink link in expected) {
             if (!recordedPaths.Contains(link.Path) && HasMatchingLink(link)) {
-                links.Add(JsonSerializer.SerializeToNode(link, ManagerState.Json));
+                game.Links.Add(link);
                 changes.Add("Recovered the managed link record for " + link.Path + ".");
             }
         }

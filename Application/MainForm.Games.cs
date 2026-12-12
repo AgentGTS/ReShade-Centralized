@@ -24,7 +24,6 @@ public sealed partial class MainForm {
             if (tabs.SelectedIndex == GamesTabIndex)
                 await RefreshGameWarningsAsync();
         };
-        FormClosed += (_, _) => gameWarningRefreshCancellation?.Cancel();
 
         layout.Controls.Add(commands, 0, 0);
         layout.Controls.Add(gamesGrid, 0, 1);
@@ -131,29 +130,24 @@ public sealed partial class MainForm {
         viewport?.Restore(gamesGrid, GameId);
     }
 
-    private static (List<GameDisplayRow> Rows, IReadOnlyDictionary<string, string>? PackageSources)
-        PrepareGamesWithInventory(
-        ManagerState? state,
-        CancellationToken cancellationToken,
-        IProgress<StorageLoadProgress>? progress,
-        IReadOnlyList<ShaderPackage> packages,
-        ShaderInventory? inventory,
-        IReadOnlyDictionary<string, string>? knownSources = null) {
-        int gameCount = state?.Games.Count ?? 0;
+    private static List<GameDisplayRow> PrepareGames(
+        ManagerState state, IReadOnlyList<ShaderPackage> packages, CancellationToken cancellationToken,
+        ShaderInventory? inventory = null, IProgress<StorageLoadProgress>? progress = null) {
+        int gameCount = state.Games.Count;
+        if (gameCount == 0)
+            return [];
+
         const string phase = "Checking games";
         progress?.Report(new(phase, 0, gameCount));
-        if (state == null || gameCount == 0)
-            return ([], null);
-
         Action<int, int>? reportProgress = StorageLoadProgress.ThrottledReporter(progress, phase);
         var games = new List<GameDisplayRow>(gameCount);
         IReadOnlySet<string>? installedEffects = inventory?.InstalledEffects;
-        IReadOnlyDictionary<string, string>? packageSources = knownSources;
+        IReadOnlyDictionary<string, string>? packageSources = null;
         string? shaderInspectionError = inventory?.EffectWarning;
         if (shaderInspectionError == null) {
             try {
                 installedEffects ??= PresetShaderCheck.InstalledEffects(state, cancellationToken);
-                packageSources ??= PresetShaderCheck.PackageSources(state, packages, cancellationToken);
+                packageSources = PresetShaderCheck.PackageSources(state, packages, cancellationToken);
             } catch (Exception error) when (error is InvalidDataException || LocalFiles.IsPathError(error)) {
                 shaderInspectionError = "Unable to check central shader packages: " + error.Message;
             }
@@ -176,50 +170,29 @@ public sealed partial class MainForm {
             reportProgress?.Invoke(games.Count, gameCount);
         }
 
-        return (games, packageSources);
+        return games;
     }
 
     private async Task RefreshGameWarningsAsync() {
-        ViewPresentation? current = presentation;
-        if (operationCancellation != null || storageLoadFailed || closeAfterOperation
-            || current?.State is not { Games.Count: > 0 } state || IsDisposed || Disposing)
+        if (operationCancellation != null || !storageReady || IsClosing
+            || storage.State is not { Games.Count: > 0 } state)
             return;
 
         gameWarningRefreshCancellation?.Cancel();
         using var cancellation = new CancellationTokenSource();
         gameWarningRefreshCancellation = cancellation;
         List<ShaderPackage> currentCatalog = catalog;
-        IReadOnlyDictionary<string, string>? knownSources = current.PackageSourcesFor(currentCatalog);
-
         try {
-            Dictionary<string, GameDisplayRow> warnings = await Task.Run(
-                () => PrepareGamesWithInventory(state, cancellation.Token, null, currentCatalog,
-                    inventory: null, knownSources).Rows.ToDictionary(game => game.Id),
-                cancellation.Token);
-
-            if (cancellation.IsCancellationRequested || IsDisposed || Disposing || closeAfterOperation
-                || operationCancellation != null
-                || !ReferenceEquals(presentation, current)
-                || !ReferenceEquals(catalog, currentCatalog))
-                return;
-
-            foreach (DataGridViewRow row in gamesGrid.Rows) {
-                if (row.Cells["Id"].Value is string id && warnings.TryGetValue(id, out GameDisplayRow? game)) {
-                    UpdateWarning(row.Cells["InstallationWarning"], game.InstallationWarning);
-                    UpdateWarning(row.Cells["ShaderWarning"], game.ShaderWarning);
-                }
-            }
+            List<GameDisplayRow> rows = await Task.Run(
+                () => PrepareGames(state, currentCatalog, cancellation.Token), cancellation.Token);
+            if (!cancellation.IsCancellationRequested && !IsClosing)
+                ApplyGames(rows);
         } catch (OperationCanceledException) when (cancellation.IsCancellationRequested) {
         } catch (Exception error) {
             WriteLog("Could not refresh game warnings: " + error.Message);
         } finally {
             if (ReferenceEquals(gameWarningRefreshCancellation, cancellation))
                 gameWarningRefreshCancellation = null;
-        }
-
-        static void UpdateWarning(DataGridViewCell cell, string? value) {
-            if (!Equals(cell.Value, value))
-                cell.Value = value;
         }
     }
 }
