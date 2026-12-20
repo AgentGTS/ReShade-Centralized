@@ -122,6 +122,8 @@ public static class ConfigurationService {
         document.SetDefault("INPUT", "KeyOverlay", "36,0,0,0");
         document.SetDefault("GENERAL", "PerformanceMode", "0");
         document.SetDefault("GENERAL", "PresetTransitionDuration", "1000");
+        document.SetDefault("GENERAL", "SkipLoadingDisabledEffects", "1");
+        document.SetDefault("OVERLAY", "TutorialProgress", "5");
         bool saved = original == null
             ? transaction.WriteTextIfAbsent(path, document.ToString())
             : transaction.RewriteIfUnchanged(path, LocalFiles.HashBytes(original), document.ToString());

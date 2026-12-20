@@ -5,6 +5,8 @@ Quick start
 3. In Games, choose Install game and pick the game's actual .exe. Check graphics API can suggest an option. Choose the API and build, review any replacements, then install.
 4. Press Home in the game to open ReShade and save a preset.
 
+New profiles default to 'Load only enabled effects' in ReShade's Settings > General. Use 'Force load all effects' on the Home tab to browse the rest.
+
 Vulkan
 
 The layer is shared. Close your Vulkan games, pick its build in Runtime & storage, and hit Apply / repair before installing a Vulkan game. If another installer set up a disabled or explicit layer, use that installer to enable it. Use Manage game for an untracked game in the Vulkan list.
