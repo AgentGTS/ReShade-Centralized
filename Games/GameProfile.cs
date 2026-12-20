@@ -22,12 +22,16 @@ public sealed class GameProfile {
     public string Directory { get; set; } = "";
     public List<OwnedLink> Links { get; set; } = [];
 
+    // Older profiles predate tracking the local search paths inserted by the app.
+    public string[]? GeneratedLocalSearchPaths { get; set; }
+
     internal bool HasDefinedRenderSettings() =>
         Enum.IsDefined(Api) && Enum.IsDefined(Build) && Enum.IsDefined(Architecture);
 
     public GameProfile Clone() {
         var copy = (GameProfile)MemberwiseClone();
         copy.Links = [.. Links];
+        copy.GeneratedLocalSearchPaths = GeneratedLocalSearchPaths?.ToArray();
         return copy;
     }
 }

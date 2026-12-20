@@ -43,12 +43,8 @@ public sealed class GameLibrary(CentralStorage storage, VulkanService vulkan) {
         game.Name = Path.GetFileName(game.Executable);
         game.Directory = plan.ProfileDirectory;
         game.Architecture = plan.Architecture;
-        string dll = RuntimePath(state.Paths, game.Build, game.Architecture);
-        if (!PortableExecutable.IsReShade(dll) || PortableExecutable.Architecture(dll) != game.Architecture) {
-            throw new IOException($"The {DisplayNames.For(game.Build)} runtime for {game.Architecture} " +
-                "is missing or invalid. " +
-                "Open Runtime & storage > Update ReShade, then retry Games > Install game or Repair / edit.");
-        }
+        if (game.Api != RenderApi.Vulkan)
+            RuntimeService.ValidateInstalledDll(state, game.Build, game.Architecture);
 
         string? initial = plan.Configuration == null ? null : ConfigurationService.ReadConfigurationText(
             plan.Configuration.Read());
@@ -58,7 +54,7 @@ public sealed class GameLibrary(CentralStorage storage, VulkanService vulkan) {
                 "Review the existing profile before importing another preset.");
         }
 
-        ConfigurationService.Update(state, game, transaction, initial);
+        ConfigurationService.Update(state, game, transaction, initial, importedPresetPath: plan.Preset?.Path);
         foreach ((OwnedLink old, bool present) in plan.ObsoleteLinks) {
             if (LocalFiles.Occupied(old.Path)
                 && (!present || !transaction.DeleteIfUnchanged(old.Path, expectedTarget: old.Target)))
@@ -167,7 +163,8 @@ public static class GameRemoval {
         }
 
         var presets = new List<ReviewedFile>();
-        var otherPresets = new Lazy<HashSet<string>?>(() => PresetsUsedByOtherGames(state, game));
+        var otherPresets = new Lazy<HashSet<string>?>(() =>
+            ConfigurationService.ReferencedPresets(state.Games.Where(other => other.Id != game.Id)));
         foreach (string path in candidates) {
             if (!Inside(game.Directory, path) || LocalFiles.Same(path, config)) {
                 result.PreservedFiles.Add(path);
@@ -179,7 +176,7 @@ public static class GameRemoval {
                 continue;
 
             if (LocalFiles.Link(path) == null && File.Exists(path) && ReadPreset(path) is { } preset
-                && otherPresets.Value is { } referenced && !referenced.Contains(LocalFiles.NormalizePath(path)))
+                && otherPresets.Value is { } referenced && !ConfigurationService.IsReferencedPreset(referenced, path))
                 presets.Add(preset);
             else
                 result.PreservedFiles.Add(path);
@@ -202,25 +199,6 @@ public static class GameRemoval {
         } catch (InvalidDataException) {
             return null;
         }
-    }
-
-    private static HashSet<string>? PresetsUsedByOtherGames(ManagerState state, GameProfile game) {
-        var presets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (GameProfile other in state.Games.Where(other => other.Id != game.Id)) {
-            string config = ConfigurationService.ConfigPath(other);
-            LocalFiles.CheckParents(config);
-            if (LocalFiles.Link(config) != null || Directory.Exists(config) || !File.Exists(config))
-                return null;
-
-            try {
-                if (ConfigurationService.ReadSelectedPreset(config, other.Directory) is { } selected)
-                    presets.Add(LocalFiles.NormalizePath(selected));
-            } catch (Exception error) when (error is InvalidDataException || LocalFiles.IsPathError(error)) {
-                return null;
-            }
-        }
-
-        return presets;
     }
 
     private static bool Inside(string directory, string path) =>

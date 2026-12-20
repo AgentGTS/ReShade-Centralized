@@ -18,6 +18,7 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="ReShadeCentralized.Tests" />
     <Compile Include="Application\**\*.cs" />
     <Compile Include="Games\**\*.cs" />
     <Compile Include="Runtimes\**\*.cs" />

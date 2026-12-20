@@ -10,24 +10,9 @@ internal static class StateMigration {
 
     public static ManagerState Read(string text, string directory, out IReadOnlyList<string> repairs) {
         var changes = new List<string>();
-        JsonNode? parsed;
-
-        try {
-            parsed = JsonNode.Parse(text);
-        } catch (JsonException) {
-            parsed = JsonNode.Parse(
-                text,
-                documentOptions: new JsonDocumentOptions {
-                    AllowTrailingCommas = true,
-                    CommentHandling = JsonCommentHandling.Skip
-                });
-            changes.Add("Removed JSON comments or trailing commas from storage settings.");
-        }
-
-        JsonObject document = parsed as JsonObject ??
-            throw new InvalidDataException("Central storage settings must contain a JSON object.");
+        JsonObject document = Parse(text, changes);
+        NormalizeKeys<ManagerState>(document, changes);
         int version = ReadVersion(document, changes);
-
         if (version > StateStore.CurrentSchemaVersion)
             throw new InvalidDataException("This storage requires a newer app version. Update the app to open it.");
 
@@ -41,14 +26,11 @@ internal static class StateMigration {
 
         document["SchemaVersion"] = StateStore.CurrentSchemaVersion;
         JsonObject pathsNode = Ensure<JsonObject>(document, "Paths", changes);
+        NormalizeKeys<CentralPaths>(pathsNode, changes);
         string root = Text(pathsNode, "Root");
-
-        if (root.Length == 0 || root == ".") {
+        ValidateRoot(root, directory);
+        if (root.Length == 0 || root == ".")
             Repair(pathsNode, "Root", directory, changes, "Recovered the central storage path from the selected folder.");
-        } else if (!Path.IsPathFullyQualified(root) || !LocalFiles.Same(root, directory)) {
-            throw new InvalidDataException("Storage settings refer to a different location: " + root +
-                ". Return storage to its original path before opening it; game links still use that path.");
-        }
 
         foreach (string key in ObjectSettings)
             Ensure<JsonObject>(document, key, changes);
@@ -56,24 +38,30 @@ internal static class StateMigration {
             Ensure<JsonArray>(document, key, changes);
 
         CentralPaths paths = CentralPaths.At(directory);
-
-        foreach (JsonNode? entry in (JsonArray)document["Games"]!) {
-            JsonObject game = entry as JsonObject ?? throw new InvalidDataException("A game record is not an object.");
+        foreach (JsonObject game in Records<GameProfile>(document, "Games", changes))
             NormalizeGame(game, paths, changes);
-        }
 
         var packageFolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (JsonNode? entry in (JsonArray)document["Packages"]!) {
-            JsonObject package = entry as JsonObject ??
-                throw new InvalidDataException("A shader package record is not an object.");
+        foreach (JsonObject package in Records<InstalledPackage>(document, "Packages", changes)) {
             string id = Text(package, "Id");
             if (!packageFolders.Add(ShaderFiles.PackageDirectory(paths.Shaders, id)))
                 throw new InvalidDataException("Multiple packages use the same shader folder: " + id);
             Ensure<JsonObject>(package, "Files", changes);
         }
 
+        foreach (JsonObject entry in ((JsonArray)document["OwnedVulkanApps"]!).OfType<JsonObject>())
+            NormalizeKeys<VulkanAppEntry>(entry, changes);
+        foreach (JsonObject entry in ((JsonArray)document["OwnedVulkanRegistrations"]!).OfType<JsonObject>())
+            NormalizeKeys<LayerRegistration>(entry, changes);
+
         ManagerState state = document.Deserialize<ManagerState>(ManagerState.Json) ??
             throw new InvalidDataException("Central storage settings are empty.");
+        if (state.Games.Count != document["Games"]!.AsArray().Count
+            || state.Packages.Count != document["Packages"]!.AsArray().Count
+            || state.SelectedPackages.Count != document["SelectedPackages"]!.AsArray().Count
+            || state.OwnedVulkanApps.Count != document["OwnedVulkanApps"]!.AsArray().Count
+            || state.OwnedVulkanRegistrations.Count != document["OwnedVulkanRegistrations"]!.AsArray().Count)
+            throw new InvalidDataException("Not all storage records could be loaded. The original settings were kept.");
 
         if (version < 4) {
             state.SelectedPackages = state.SelectedPackages
@@ -86,21 +74,104 @@ internal static class StateMigration {
         if (!Enum.IsDefined(state.VulkanBuild))
             throw new InvalidDataException("Storage contains an unknown Vulkan runtime build.");
 
+        ValidateUniqueGames(state.Games);
         foreach (GameProfile game in state.Games)
             RecoverLinks(paths, game, changes);
 
-        int gameCount = state.Games.Count;
-
-        bool HasDuplicate(Func<GameProfile, string?> key) =>
-            state.Games.DistinctBy(key, StringComparer.OrdinalIgnoreCase).Count() != gameCount;
-        if (HasDuplicate(game => game.Id) || HasDuplicate(game => game.Directory)
-            || HasDuplicate(game => Path.GetDirectoryName(game.Executable))) {
-            throw new InvalidDataException("Multiple game records use the same profile or game folder. " +
-                "Resolve the duplicate settings.");
-        }
-
         repairs = changes;
         return state;
+    }
+
+    private static JsonObject Parse(string text, List<string> changes) {
+        JsonNode? parsed;
+
+        try {
+            parsed = JsonNode.Parse(text, documentOptions: new() { AllowDuplicateProperties = false });
+        } catch (JsonException) {
+            parsed = JsonNode.Parse(
+                text,
+                documentOptions: new JsonDocumentOptions {
+                    AllowDuplicateProperties = false,
+                    AllowTrailingCommas = true,
+                    CommentHandling = JsonCommentHandling.Skip
+                });
+            changes.Add("Removed JSON comments or trailing commas from storage settings.");
+        }
+
+        return parsed as JsonObject ??
+            throw new InvalidDataException("Central storage settings must contain a JSON object.");
+    }
+
+    internal static string ReadRoot(string text) {
+        JsonObject document = Parse(text, []);
+        NormalizeKeys<ManagerState>(document, []);
+        if (document["Paths"] is not JsonObject paths)
+            return "";
+        NormalizeKeys<CentralPaths>(paths, []);
+        return Text(paths, "Root");
+    }
+
+    internal static void ValidateRoot(string root, string directory) {
+        if (root.Length == 0 || root == ".")
+            return;
+
+        if (!Path.IsPathFullyQualified(root) || !LocalFiles.Same(root, directory)) {
+            throw new InvalidDataException("Storage settings refer to a different location: " + root +
+                ". Return storage to its original path before opening it; game links still use that path.");
+        }
+    }
+
+    // Normalize model properties only. Keys in the file and hash dictionaries are actual paths.
+    private static void NormalizeKeys<T>(JsonObject record, List<string> changes) {
+        var properties = JsonSerializerOptions.Default.GetTypeInfo(typeof(T)).Properties;
+        foreach (string key in record.Select(pair => pair.Key).ToArray()) {
+            string? name = properties.FirstOrDefault(property => property.Set != null
+                && property.Name.Equals(key, StringComparison.OrdinalIgnoreCase))?.Name;
+            if (name == null || name == key)
+                continue;
+            if (record.ContainsKey(name))
+                throw new InvalidDataException($"Conflicting storage settings '{key}' and '{name}'.");
+            JsonNode? value = record[key];
+            record.Remove(key);
+            record[name] = value;
+            changes.Add($"Restored the spelling of '{key}' to '{name}'.");
+        }
+    }
+
+    private static IEnumerable<JsonObject> Records<T>(JsonObject document, string key, List<string> changes) {
+        foreach (JsonNode? entry in (JsonArray)document[key]!) {
+            JsonObject record = entry as JsonObject ?? throw new InvalidDataException($"Invalid record in {key}.");
+            NormalizeKeys<T>(record, changes);
+            yield return record;
+        }
+    }
+
+    private static void ValidateUniqueGames(List<GameProfile> games) {
+        var ids = new Dictionary<string, GameProfile>(StringComparer.OrdinalIgnoreCase);
+        var executableFolders = new Dictionary<string, GameProfile>(StringComparer.OrdinalIgnoreCase);
+        var profiles = new Dictionary<string, GameProfile>(StringComparer.OrdinalIgnoreCase);
+        foreach (GameProfile game in games) {
+            string directory = Path.GetDirectoryName(Path.GetFullPath(game.Executable))
+                ?? throw new InvalidDataException("Invalid game executable: " + game.Executable);
+            Add(ids, game.Id, game);
+            Add(executableFolders, directory, game);
+            Add(profiles, LocalFiles.NormalizePath(game.Directory), game);
+        }
+
+        foreach ((string folder, GameProfile game) in profiles) {
+            for (string? parent = Path.GetDirectoryName(folder); parent != null;
+                parent = Path.GetDirectoryName(parent)) {
+                if (profiles.TryGetValue(parent, out GameProfile? other))
+                    throw new InvalidDataException(
+                        $"Overlapping game profiles: {other.Directory} and {game.Directory}.");
+            }
+        }
+
+        static void Add(Dictionary<string, GameProfile> known, string key, GameProfile game) {
+            if (!known.TryAdd(key, game))
+                throw new InvalidDataException($"Game records for {known[key].Executable} and {game.Executable} " +
+                    $"both use '{key}'. Resolve the duplicate settings.");
+        }
     }
 
     private static int ReadVersion(JsonObject document, List<string> changes) {
@@ -123,6 +194,8 @@ internal static class StateMigration {
 
     private static void NormalizeGame(JsonObject game, CentralPaths paths, List<string> changes) {
         JsonArray links = Ensure<JsonArray>(game, "Links", changes);
+        foreach (JsonObject link in links.OfType<JsonObject>())
+            NormalizeKeys<OwnedLink>(link, changes);
         string executable = Text(game, "Executable");
 
         if (!Path.IsPathFullyQualified(executable)) {
@@ -170,6 +243,8 @@ internal static class StateMigration {
         if (savedProfile != profile)
             Repair(game, "Directory", profile, changes, "Recovered a game's central profile path.");
 
+        if (!Path.IsPathFullyQualified(profile))
+            throw new InvalidDataException("A game profile path must be absolute: " + profile);
         LocalFiles.ContainedPath(paths.Profiles, profile);
         string displayName = Path.GetFileName(executable);
 

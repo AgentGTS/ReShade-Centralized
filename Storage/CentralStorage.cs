@@ -15,6 +15,19 @@ public sealed class CentralStorage(StateStore store, ILayerRegistry registry) : 
     public ManagerState RequireState() => State ??
         throw new InvalidOperationException("Choose central storage in Setup first.");
 
+    internal void ResetForRetry() {
+        if (!operationGate.Wait(0))
+            throw new InvalidOperationException("Cannot reset storage while an operation is in progress.");
+
+        try {
+            State = null;
+            previousTransaction = null;
+            Store.ResetLoadedState();
+        } finally {
+            operationGate.Release();
+        }
+    }
+
     internal void ReportWarning(string message) {
         try {
             Warning?.Invoke(message);
@@ -58,11 +71,16 @@ public sealed class CentralStorage(StateStore store, ILayerRegistry registry) : 
                 return Task.CompletedTask;
 
             Store.SelectDirectory(path);
-            if (folder == null && !Directory.Exists(Store.DirectoryPath))
+            bool exists = Directory.Exists(Store.DirectoryPath);
+            if (folder == null && !exists)
                 throw new IOException("Saved central storage is unavailable: " + Store.DirectoryPath +
                     ". Reconnect its drive or choose a folder in Setup.");
 
-            using SafeFileHandle lease = StorageLease.Acquire(Store.DirectoryPath);
+            // A pending operation may have removed the settings file partway through a replacement.
+            if (folder != null && exists && !LocalFiles.Occupied(Store.StatePath) && !Directory.Exists(Store.Recovery))
+                CheckNewStorage(CentralPaths.At(Store.DirectoryPath));
+
+            using SafeFileHandle lease = StorageLease.Acquire(Store.DirectoryPath, temporaryIfNew: exists);
             State = LoadStorage(cancellationToken);
             if (State == null) {
                 if (folder == null)
@@ -90,6 +108,7 @@ public sealed class CentralStorage(StateStore store, ILayerRegistry registry) : 
         }, cancellationToken);
 
     private ManagerState? LoadStorage(CancellationToken cancellationToken) {
+        Store.CheckRecoveryLocation();
         RecoverPending();
         cancellationToken.ThrowIfCancellationRequested();
         ManagerState? state = Store.Load(out IReadOnlyList<string> repairs, out byte[] originalSettings);
@@ -184,18 +203,23 @@ public sealed class CentralStorage(StateStore store, ILayerRegistry registry) : 
 internal static class StorageLease {
     internal const string FileName = ".ReShadeCentralized.lock";
 
-    internal static SafeFileHandle Acquire(string root) {
+    internal static SafeFileHandle Acquire(string root, bool temporaryIfNew = false) {
         root = Path.GetFullPath(root);
         string path = Path.Combine(root, FileName);
         LocalFiles.CreateDirectory(root);
         LocalFiles.CheckParents(path);
 
-        SafeFileHandle handle = LocalFiles.CreateFileW(
-            path, 0x80000000, FileShare.None, 0, FileMode.OpenOrCreate, 0x00200000, 0);
+        // Never delete an existing lock. A lease created while testing a folder expires with this handle.
+        bool temporary = temporaryIfNew && LocalFiles.AttributesIfPresent(path) == null;
+        const uint openReparsePoint = 0x00200000;
+        const uint deleteOnClose = 0x04000000;
+        SafeFileHandle handle = LocalFiles.CreateFileW(path, 0x80000000, FileShare.None, 0,
+            temporary ? FileMode.CreateNew : FileMode.OpenOrCreate,
+            temporary ? openReparsePoint | deleteOnClose : openReparsePoint, 0);
         if (handle.IsInvalid) {
             int code = Marshal.GetLastWin32Error();
             handle.Dispose();
-            string message = code is 32 or 33
+            string message = code is 32 or 33 or 80 or 183
                 ? "Central storage is in use by another app instance: "
                 : "Cannot lock central storage: ";
             throw new IOException(message + root, new Win32Exception(code));

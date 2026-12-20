@@ -56,8 +56,13 @@ internal sealed class PackagesGrid : AppGrid {
             return;
 
         e.Paint(e.ClipBounds, e.PaintParts & ~DataGridViewPaintParts.ContentForeground);
-        bool locked = Rows[e.RowIndex].Cells[e.ColumnIndex].ReadOnly || !Enabled;
-        DarkTheme.DrawCheckBox(e.Graphics, CenterCell(e.CellBounds), e.Value is true, locked, LogicalToDeviceUnits(2));
+        DataGridViewCell cell = Rows[e.RowIndex].Cells[e.ColumnIndex];
+        Rectangle bounds = cell.ContentBounds;
+        if (!bounds.IsEmpty) {
+            bounds.Offset(e.CellBounds.Location);
+            DarkTheme.DrawCheckBox(e.Graphics, bounds, e.Value is true,
+                cell.ReadOnly || !Enabled, LogicalToDeviceUnits(2));
+        }
         e.Handled = true;
     }
 

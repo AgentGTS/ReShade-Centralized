@@ -96,10 +96,13 @@ public sealed partial class MainForm : Form {
         root.Controls.Add(footer);
 
         cancelButton.Click += async (_, _) => {
-            if (operationCancellation == null && !storageReady)
+            if (operationCancellation != null) {
+                cancelButton.Enabled = false;
+                operationCancellation.Cancel();
+            } else if (!storageReady)
                 await LoadStorageAsync();
-            else
-                operationCancellation?.Cancel();
+            else if (viewRefreshPending)
+                await RunOperationAsync("Refreshing view", _ => Task.CompletedTask);
         };
         chooseStorageButton.Click += async (_, _) => {
             if (ShowStorageSetup() is { } folder)

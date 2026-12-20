@@ -18,6 +18,13 @@ public sealed class ShaderLibrary(CentralStorage storage, Downloads downloads) {
             if (!ReferenceEquals(storage.State, plan.State))
                 throw new IOException("Shader selections or installed packages changed. Review the removals again.");
 
+            // Check the whole selection before committing any changes, including other removals.
+            if (plan.Removals.Count > 0) {
+                var roots = plan.Removals.SelectMany(package =>
+                    new ShaderFiles.PackageFolders(plan.State.Paths, package.Id).All);
+                CheckPresetConflicts(plan.State, RemovalTargets(roots), cancellationToken);
+            }
+
             SaveShaderChoices(plan.Selected.Select(package => package.Id), cancellationToken);
 
             foreach (ShaderPackage package in plan.Selected.Where(package => !package.InstalledOnly)
@@ -183,6 +190,42 @@ public sealed class ShaderLibrary(CentralStorage storage, Downloads downloads) {
         }
     }
 
+    private static IEnumerable<string> RemovalTargets(IEnumerable<string> roots) {
+        foreach (string root in roots) {
+            LocalFiles.CheckDirectory(root);
+            if (LocalFiles.Link(root) != null || File.Exists(root))
+                throw new IOException("A shader folder must be a regular directory: " + root);
+            if (Directory.Exists(root)) {
+                foreach (string file in ShaderFiles.EnumerateFiles(root))
+                    yield return file;
+            }
+        }
+    }
+
+    private static void CheckPresetConflicts(
+        ManagerState state, IEnumerable<string> targets, CancellationToken cancellationToken) {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (state.Games.Count == 0)
+            return;
+
+        HashSet<string> presets = ConfigurationService.ReferencedPresets(state.Games)
+            ?? throw new IOException("Cannot verify all registered preset paths. " +
+                "Check the game profiles before removing shaders.");
+        // The references include physical filenames. Only resolve matching names through directory aliases.
+        var names = presets.Select(Path.GetFileName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var conflicts = new List<string>();
+        foreach (string file in targets) {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (names.Contains(Path.GetFileName(file)) && ConfigurationService.IsReferencedPreset(presets, file))
+                conflicts.Add(file);
+        }
+
+        if (conflicts.Count > 0)
+            throw new IOException("Removing shaders would delete presets used by registered games. " +
+                "Move these presets outside the shader folder and update their references first:\n" +
+                string.Join("\n", conflicts));
+    }
+
     private void RemoveShaderFiles(
         ManagerState state,
         IReadOnlyList<string> roots,
@@ -190,18 +233,15 @@ public sealed class ShaderLibrary(CentralStorage storage, Downloads downloads) {
         CancellationToken cancellationToken,
         Action<int>? beforeDelete = null) {
         var files = new List<(string Path, string Hash)>();
-        foreach (string root in roots) {
-            LocalFiles.CheckDirectory(root);
-            if (LocalFiles.Link(root) != null || File.Exists(root))
-                throw new IOException("A shader folder must be a regular directory: " + root);
-            if (Directory.Exists(root)) {
-                foreach (string file in ShaderFiles.EnumerateFiles(root)) {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    files.Add((file, LocalFiles.Hash(file, cancellationToken)));
-                }
-            }
+        foreach (string file in RemovalTargets(roots)) {
+            cancellationToken.ThrowIfCancellationRequested();
+            files.Add((file, LocalFiles.Hash(file, cancellationToken)));
         }
+
         beforeDelete?.Invoke(files.Count);
+        // Recheck the exact files after downloads and hashing. Profile references may have changed.
+        if (files.Count > 0)
+            CheckPresetConflicts(state, files.Select(file => file.Path), cancellationToken);
         using (FileTransaction transaction = storage.BeginTransaction(description)) {
             foreach ((string file, string hash) in files) {
                 cancellationToken.ThrowIfCancellationRequested();

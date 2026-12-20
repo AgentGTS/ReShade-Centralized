@@ -1,5 +1,3 @@
-using System.IO.Enumeration;
-
 namespace ReShadeCentralized;
 
 public static class PresetShaderCheck {
@@ -76,28 +74,22 @@ public static class PresetShaderCheck {
         }
     }
 
-    private static (string[] Missing, string[] Unknown) Inspect(
+    private static (string[] Missing, string[] Unknown, string[] Unavailable) Inspect(
         GameProfile game,
-        IReadOnlySet<string> installedEffects,
+        EffectIndex index,
         CancellationToken cancellationToken) {
         cancellationToken.ThrowIfCancellationRequested();
         string configPath = ConfigurationService.ConfigPath(game);
         if (!File.Exists(configPath))
-            return ([], []);
+            return ([], [], []);
 
         IniDocument config = ConfigurationService.ReadConfiguration(configPath);
-        string? presetPath = ConfigurationService.SelectedPreset(config, game.Directory);
-        if (presetPath == null) {
-            if (IniDocument.Split(config.Get("GENERAL", "PresetPath")).Any(path => !string.IsNullOrWhiteSpace(path)))
-                throw new FileNotFoundException("The selected preset file was not found.");
-
-            return ([], []);
-        }
-
+        string presetPath = ConfigurationService.EffectivePreset(config, game.Directory);
         IniDocument preset = ConfigurationService.ReadConfiguration(presetPath);
         var missing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var unknown = new List<string>();
-        foreach (string entry in IniDocument.Split(preset.Get("", "Techniques"))) {
+        foreach (string entry in preset.GetList("", "Techniques")) {
+            cancellationToken.ThrowIfCancellationRequested();
             string technique = entry.Trim();
             if (technique.Length == 0)
                 continue;
@@ -106,82 +98,74 @@ public static class PresetShaderCheck {
             string effect = technique[(at + 1)..];
             if (at <= 0 || !IsEffect(effect)) {
                 unknown.Add(technique);
-            } else if (!installedEffects.Contains(effect)) {
+            } else {
                 missing.Add(effect);
             }
         }
 
-        ExcludeGameLocalEffects(game, config, missing, cancellationToken);
+        string[] unavailable = missing.Count == 0 ? [] :
+            index.ExcludeAvailable(config, game.Directory, missing, cancellationToken);
         return (missing.Order(StringComparer.OrdinalIgnoreCase).ToArray(),
-            unknown.Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
+            unknown.Distinct(StringComparer.OrdinalIgnoreCase).ToArray(), unavailable);
     }
 
-    private static void ExcludeGameLocalEffects(
-        GameProfile game,
-        IniDocument config,
-        HashSet<string> missing,
-        CancellationToken cancellationToken) {
-        if (missing.Count == 0 || !Path.IsPathFullyQualified(game.Executable)
-            || Path.GetDirectoryName(Path.GetFullPath(game.Executable)) is not { } gameDirectory)
-            return;
+    // Shared only for one refresh. The trailing ** distinguishes a recursive search of the same root.
+    internal sealed class EffectIndex {
+        private sealed record SearchResult(HashSet<string> Effects, string? Unavailable);
+        private readonly Dictionary<string, SearchResult> roots = new(StringComparer.OrdinalIgnoreCase);
 
-        string? configuredBase = IniDocument.Split(config.Get("INSTALL", "BasePath")).FirstOrDefault();
-        string baseDirectory = string.IsNullOrWhiteSpace(configuredBase)
-            ? game.Directory
-            : Path.GetFullPath(Environment.ExpandEnvironmentVariables(configuredBase), game.Directory);
-        var searched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (string search in IniDocument.Split(config.Get("GENERAL", "EffectSearchPaths"))) {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (string.IsNullOrWhiteSpace(search))
-                continue;
-
-            try {
-                string path = Path.GetFullPath(Environment.ExpandEnvironmentVariables(search), baseDirectory);
-                bool recursive = Path.GetFileName(path) == "**";
-                string directory = recursive ? Path.GetDirectoryName(path)! : path;
-                if ((!LocalFiles.Same(directory, gameDirectory) && !LocalFiles.IsBelow(directory, gameDirectory))
-                    || !searched.Add(path) || !Directory.Exists(directory))
+        internal string[] ExcludeAvailable(
+            IniDocument config, string directory, HashSet<string> missing, CancellationToken cancellationToken) {
+            string basePath = ConfigurationService.BasePath(config, directory);
+            string[] searches = config.Get("GENERAL", "EffectSearchPaths") == null
+                ? ["."] : config.GetList("GENERAL", "EffectSearchPaths");
+            var unavailable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string search in searches) {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (string.IsNullOrWhiteSpace(search))
                     continue;
 
-                foreach (string effect in GameLocalEffects(directory, recursive, cancellationToken)) {
-                    missing.Remove(effect);
+                try {
+                    string path = Path.TrimEndingDirectorySeparator(ConfigurationService.ResolvePath(search, basePath));
+                    if (!roots.TryGetValue(path, out SearchResult? result))
+                        roots[path] = result = Scan(path, cancellationToken);
+                    missing.RemoveWhere(result.Effects.Contains);
                     if (missing.Count == 0)
-                        return;
+                        return [];
+                    if (result.Unavailable != null)
+                        unavailable.Add(result.Unavailable);
+                } catch (Exception error) when (LocalFiles.IsPathError(error)) {
+                    unavailable.Add(search);
                 }
-            } catch (Exception error) when (LocalFiles.IsPathError(error)) {
-                // Continue with the remaining game-local search paths.
             }
+            return [.. unavailable];
         }
-    }
 
-    private static IEnumerable<string> GameLocalEffects(
-        string directory,
-        bool recursive,
-        CancellationToken cancellationToken) {
-        cancellationToken.ThrowIfCancellationRequested();
-        var options = new EnumerationOptions {
-            AttributesToSkip = 0,
-            IgnoreInaccessible = true,
-            RecurseSubdirectories = recursive
-        };
-        return new FileSystemEnumerable<string>(directory,
-            (ref FileSystemEntry entry) => entry.FileName.ToString(), options) {
-            ShouldRecursePredicate = (ref FileSystemEntry entry) =>
-                (entry.Attributes & FileAttributes.ReparsePoint) == 0,
-            ShouldIncludePredicate = IsAvailable
-        };
-
-        bool IsAvailable(ref FileSystemEntry entry) {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (entry.IsDirectory || !IsEffect(entry.FileName))
-                return false;
-
-            try {
-                return new GameFileInspection(entry.ToFullPath()).HasFileTarget;
-            } catch (Exception error) when (LocalFiles.IsPathError(error)) {
-                return false;
+        private static SearchResult Scan(string search, CancellationToken cancellationToken) {
+            bool recursive = Path.GetFileName(search) == "**";
+            var pending = new Stack<DirectoryInfo>();
+            pending.Push(new DirectoryInfo(recursive ? Path.GetDirectoryName(search)! : search));
+            var effects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string? unavailable = null;
+            while (pending.TryPop(out DirectoryInfo? directory)) {
+                cancellationToken.ThrowIfCancellationRequested();
+                try {
+                    foreach (FileSystemInfo entry in directory.EnumerateFileSystemInfos()) {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        bool link = entry.Attributes.HasFlag(FileAttributes.ReparsePoint);
+                        if (entry is DirectoryInfo child) {
+                            if (recursive && !link)
+                                pending.Push(child);
+                        } else if (IsEffect(entry.Name)
+                            && (!link || new GameFileInspection(entry.FullName).HasFileTarget)) {
+                            effects.Add(entry.Name);
+                        }
+                    }
+                } catch (Exception error) when (LocalFiles.IsPathError(error)) {
+                    unavailable ??= directory.FullName;
+                }
             }
+            return new(effects, unavailable);
         }
     }
 
@@ -195,16 +179,26 @@ public static class PresetShaderCheck {
         GameProfile game,
         IReadOnlySet<string> installedEffects,
         IReadOnlyDictionary<string, string>? packageSources = null,
+        CancellationToken cancellationToken = default) =>
+        // A global set of filenames cannot establish which files this profile searches.
+        GetWarning(game, new EffectIndex(), packageSources, cancellationToken);
+
+    internal static string GetWarning(
+        GameProfile game,
+        EffectIndex index,
+        IReadOnlyDictionary<string, string>? packageSources = null,
         CancellationToken cancellationToken = default) {
         try {
-            (string[] missing, string[] unknown) = Inspect(game, installedEffects, cancellationToken);
+            var (missing, unknown, unavailable) = Inspect(game, index, cancellationToken);
             var warnings = new List<string>();
             if (missing.Length > 0) {
-                warnings.Add(
-                    "Selected preset references effects missing from central packages and game-local search paths:\n" +
-                    string.Join("\n", missing.Select(effect =>
-                        effect + " \u2014 " +
-                        (packageSources?.GetValueOrDefault(EffectName(effect)) ?? "Package unknown"))));
+                string heading = unavailable.Length == 0
+                    ? "Preset effects missing from the configured search paths:"
+                    : "Unable to check these search paths:\n" + string.Join("\n", unavailable) +
+                        "\n\nCould not verify these preset effects:";
+                warnings.Add(heading + "\n" + string.Join("\n", missing.Select(effect =>
+                    effect + " \u2014 " +
+                    (packageSources?.GetValueOrDefault(EffectName(effect)) ?? "Package unknown"))));
             }
 
             if (unknown.Length > 0) {

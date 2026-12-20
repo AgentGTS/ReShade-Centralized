@@ -21,16 +21,13 @@ public static class ShaderFiles {
         Action<int, int>? progress = null) {
         var inventory = new ShaderInventory();
 
-        HashSet<string>? effects = state.Games.Count > 0 ? inventory.InstalledEffects : null;
         int checkedPackages = 0;
         foreach (InstalledPackage package in state.Packages) {
             cancellationToken.ThrowIfCancellationRequested();
             try {
-                inventory.Completeness[package.Id] = InspectPackage(package, state.Paths, cancellationToken, effects);
+                inventory.Completeness[package.Id] = InspectPackage(package, state.Paths, cancellationToken);
             } catch (Exception error) when (error is InvalidDataException || LocalFiles.IsPathError(error)) {
                 inventory.Completeness[package.Id] = false;
-                inventory.EffectWarning ??= "Unable to check central shader packages: " + error.Message;
-                effects = null;
             }
             progress?.Invoke(++checkedPackages, state.Packages.Count);
         }
@@ -48,6 +45,8 @@ public static class ShaderFiles {
 
     internal static bool IsShaderRecord(string key) => key.StartsWith("shaders/", StringComparison.OrdinalIgnoreCase);
 
+    private static bool IsEffectRecord(string key) => IsShaderRecord(key) && PresetShaderCheck.IsEffect(key);
+
     internal static bool InspectPackage(
         InstalledPackage package,
         CentralPaths paths,
@@ -61,7 +60,7 @@ public static class ShaderFiles {
             if (!complete && effects == null)
                 break;
             cancellationToken.ThrowIfCancellationRequested();
-            bool effect = effects != null && IsShaderRecord(key) && PresetShaderCheck.IsEffect(key);
+            bool effect = effects != null && IsEffectRecord(key);
             if (!complete && !effect)
                 continue;
             string path = folders.Resolve(key);
@@ -187,7 +186,23 @@ public static class ShaderFiles {
 
         string? shaderSource = FindTree(directories, files, "Shaders", fallbackShaderTypes);
         string? textureSource = FindTree(directories, files, "Textures", textureTypes);
-        var denied = package.DeniedEffects.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var denied = package.DeniedEffects.Select(file => Path.GetFileName(file.Trim()))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        bool Includes(string file, string source, string[] extensions) =>
+            LocalFiles.IsBelow(file, source)
+            && extensions.Contains(Path.GetExtension(file), StringComparer.OrdinalIgnoreCase)
+            && !denied.Contains(Path.GetFileName(file));
+
+        // A repository can contain screenshots or headers even when its effects have disappeared.
+        bool expectsEffects = previous?.Files.Keys.Any(IsEffectRecord) == true
+            || package.EffectFiles.Select(file => Path.GetFileName(file.Trim()))
+                .Any(name => PresetShaderCheck.IsEffect(name) && !denied.Contains(name));
+        if (expectsEffects && (shaderSource == null || !files.Any(file =>
+            PresetShaderCheck.IsEffect(file) && Includes(file, shaderSource, shaderTypes)))) {
+            throw new InvalidDataException($"No installable effects were found in {package.Name}. " +
+                "The package was expected to supply effects.");
+        }
+
         var installed = new InstalledPackage {
             Id = package.Id,
             Name = package.Name,
@@ -204,9 +219,7 @@ public static class ShaderFiles {
 
             foreach (string file in files) {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!LocalFiles.IsBelow(file, source)
-                    || !extensions.Contains(Path.GetExtension(file), StringComparer.OrdinalIgnoreCase)
-                    || denied.Contains(Path.GetFileName(file)))
+                if (!Includes(file, source, extensions))
                     continue;
 
                 Copy(file, kind, target, Path.GetRelativePath(source, file));
@@ -271,7 +284,7 @@ public static class ShaderFiles {
 
     public static List<string> DuplicateEffects(ManagerState state) {
         var managedEffects = state.Packages.SelectMany(package => package.Files.Keys
-            .Where(path => IsShaderRecord(path) && PresetShaderCheck.IsEffect(path))
+            .Where(IsEffectRecord)
             .Select(path => (Name: Path.GetFileName(path), Package: package.Name)));
         return managedEffects.GroupBy(effect => effect.Name, StringComparer.OrdinalIgnoreCase)
             .Where(group => group.Count() > 1)
@@ -282,8 +295,6 @@ public static class ShaderFiles {
 
 internal sealed class ShaderInventory {
     public Dictionary<string, bool> Completeness { get; } = new(StringComparer.OrdinalIgnoreCase);
-    public HashSet<string> InstalledEffects { get; } = new(StringComparer.OrdinalIgnoreCase);
-    public string? EffectWarning { get; set; }
 }
 
 public sealed class InstalledPackage {

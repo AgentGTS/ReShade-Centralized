@@ -68,6 +68,21 @@ public static class LocalFiles {
 
     internal static string ContainedPath(string root, string path) => Contained(root, Path.GetRelativePath(root, path));
 
+    internal static string ContainedAbsolutePath(string path) {
+        path = path.Replace('/', '\\');
+        if (!Path.IsPathFullyQualified(path) || path.StartsWith(@"\\?\", StringComparison.Ordinal)
+            || path.StartsWith(@"\\.\", StringComparison.Ordinal))
+            throw new InvalidDataException("Choose an absolute path on a drive or network share.");
+
+        string root = Path.GetPathRoot(path)!;
+        // A UNC root omits the final separator. Check the original components before resolving any '..'.
+        string relative = path[root.Length..].TrimStart('\\');
+        if (relative.Length == 0)
+            throw new InvalidDataException("Choose a path below the drive or share root.");
+
+        return Contained(root, relative);
+    }
+
     public static string Contained(string root, string relative) {
         if (Path.IsPathRooted(relative))
             throw new InvalidDataException("Absolute archive/file entry rejected.");

@@ -107,18 +107,24 @@ public sealed record ExistingInstallationNotice(string Message, bool BlocksInsta
 
 public static class InstallationInspection {
     internal static string? GetInstallationWarning(
-        GameProfile game, Dictionary<string, bool> availableTargets) {
+        CentralPaths paths, GameProfile game, Dictionary<string, bool> availableTargets) {
         var issues = new List<string>();
         if (string.IsNullOrWhiteSpace(game.Executable))
             issues.Add("Select this profile's game executable with Repair / edit.");
         else if (!File.Exists(game.Executable))
             issues.Add("Game executable is missing or unavailable: " + game.Executable);
 
-        if (game.Links.Count == 0)
-            issues.Add("Managed links have not been recorded for this profile.");
-
+        bool hasConfiguration = false;
+        bool hasProxy = false;
         foreach (OwnedLink link in game.Links) {
             try {
+                if (Path.IsPathFullyQualified(game.Executable) && IsInstallationLink(paths, game, link)) {
+                    if (Path.GetFileName(link.Path).Equals("ReShade.ini", StringComparison.OrdinalIgnoreCase))
+                        hasConfiguration = true;
+                    else
+                        hasProxy = true;
+                }
+
                 LocalFiles.CheckParents(link.Path);
                 var file = new GameFileInspection(link.Path);
                 if (!file.PointsTo(link.Target)) {
@@ -136,6 +142,11 @@ public static class InstallationInspection {
                 issues.Add("Cannot inspect managed link: " + link.Path + "\n" + error.Message);
             }
         }
+
+        if (!hasConfiguration)
+            issues.Add("No valid ReShade.ini link is recorded for this profile.");
+        if (!hasProxy && Proxy(game.Api) is { } proxy)
+            issues.Add($"No valid injector link is recorded for this profile (expected {proxy}).");
 
         return issues.Count == 0 ? null : string.Join("\n", issues) +
             "\n\nUse Repair / edit to review the installation. Unrelated hook DLLs must be resolved first.";

@@ -41,17 +41,19 @@ public sealed partial class MainForm {
 
     private readonly StorageLoadingIndicator storageLoading = new();
     private bool storageReady;
+    private bool viewRefreshPending;
 
     private void UpdateOperationControls(bool starting = false) {
         bool busy = operationCancellation != null;
-        bool retry = !busy && !storageReady && !starting;
+        bool ready = storageReady && !viewRefreshPending;
+        bool retry = !busy && !ready && !starting;
         tabs.Enabled = !IsClosing && (!busy || !storageReady);
         for (int index = 0; index <= SettingsTabIndex; index++)
-            tabs.TabPages[index].Enabled = storageReady;
+            tabs.TabPages[index].Enabled = ready;
 
-        runtimeUpdateButton.Enabled = storageReady && !IsClosing && runtimeUpdateCancellation == null;
+        runtimeUpdateButton.Enabled = ready && !busy && !IsClosing && runtimeUpdateCancellation == null;
         cancelButton.Text = retry ? "Retry" : "Cancel";
-        cancelButton.Enabled = !IsClosing && (busy || retry);
+        cancelButton.Enabled = !IsClosing && (retry || operationCancellation is { IsCancellationRequested: false });
         chooseStorageButton.Visible = retry && storage.State == null && !IsClosing;
     }
 
@@ -63,8 +65,7 @@ public sealed partial class MainForm {
     private async Task LoadStorageAsync(string? replacementDirectory = null) {
         bool closeAfterSetup = false;
         await RunOperationAsync(StorageLoadingIndicator.Description, async cancellationToken => {
-            if (storage.State == null)
-                await storage.OpenAsync(replacementDirectory, cancellationToken);
+            await storage.OpenAsync(replacementDirectory, cancellationToken);
 
             cancellationToken.ThrowIfCancellationRequested();
             if (storage.State == null) {
@@ -88,41 +89,71 @@ public sealed partial class MainForm {
         string description,
         Func<CancellationToken, Task> action,
         bool reportCompletion = true) {
-        if (operationCancellation != null || IsFormUnavailable)
+        if (operationCancellation != null || IsClosing)
             return;
 
         using var currentOperation = new CancellationTokenSource();
         operationCancellation = currentOperation;
+        CancellationToken token = currentOperation.Token;
+        ManagerState? previousState = storage.State;
+        List<ShaderPackage> previousCatalog = catalog;
+        bool reportAfterRefresh = !storageReady || viewRefreshPending;
         OperationResult result = OperationResult.Failed;
-        bool refreshed = false;
 
         try {
             var loadingProgress = BeginOperation(description, currentOperation);
-            CancellationToken token = currentOperation.Token;
-            await action(token);
-            token.ThrowIfCancellationRequested();
-            if (IsFormUnavailable)
-                throw new OperationCanceledException();
+            result = await RunStepAsync(() => action(token), "Cancelled. Completed work was kept.");
+            if (IsClosing)
+                return;
 
-            await RefreshViewAsync(token, loadingProgress);
-            refreshed = true;
-            token.ThrowIfCancellationRequested();
-            result = OperationResult.Completed;
-            if (reportCompletion)
+            // Each committed change replaces the state, even in a partially completed batch.
+            if (storageReady && (!ReferenceEquals(storage.State, previousState)
+                || !ReferenceEquals(catalog, previousCatalog)))
+                viewRefreshPending = true;
+
+            if (result == OperationResult.Cancelled || (result == OperationResult.Failed && !storageReady))
+                return;
+
+            if (result == OperationResult.Failed && !viewRefreshPending) {
+                // A failed validation can reveal changed runtime files without committing new state.
+                await RunStepAsync(async () => {
+                    await RefreshRuntimeHealthAsync(token);
+                    RefreshRuntimeUpdateNotice();
+                }, "Runtime check cancelled.");
+                return;
+            }
+
+            if (result == OperationResult.Completed && !reportAfterRefresh && reportCompletion)
                 WriteLog("Finished: " + description);
-        } catch (OperationCanceledException error) when (currentOperation.IsCancellationRequested
-            || error.CancellationToken == currentOperation.Token || IsClosing) {
-            result = OperationResult.Cancelled;
-            WriteLog("Cancelled. Completed work was kept; unfinished changes were rolled back.");
+
+            OperationResult refresh = await RunStepAsync(() => RefreshViewAsync(token, loadingProgress),
+                storageReady ? "View refresh cancelled. Completed work was kept." : "Loading cancelled.");
+            if (refresh == OperationResult.Completed)
+                viewRefreshPending = false;
+            if (result == OperationResult.Completed)
+                result = refresh;
+            if (result == OperationResult.Completed && reportAfterRefresh && reportCompletion)
+                WriteLog("Finished: " + description);
         } catch (Exception error) {
+            result = OperationResult.Failed;
             ReportError(error);
         } finally {
+            operationCancellation = null;
+            FinishOperation(result);
+        }
+
+        async Task<OperationResult> RunStepAsync(Func<Task> step, string cancellationMessage) {
             try {
-                if (!refreshed && storageReady && !IsClosing)
-                    await RunUiActionAsync(() => RefreshViewAsync(CancellationToken.None));
-            } finally {
-                operationCancellation = null;
-                FinishOperation(result);
+                token.ThrowIfCancellationRequested();
+                await step();
+                return OperationResult.Completed;
+            } catch (OperationCanceledException error) when (token.IsCancellationRequested
+                || error.CancellationToken == token || IsClosing) {
+                WriteLog(cancellationMessage);
+                return OperationResult.Cancelled;
+            } catch (Exception error) {
+                ReportError(error);
+                return OperationResult.Failed;
             }
         }
     }
@@ -155,6 +186,8 @@ public sealed partial class MainForm {
         };
         if (!storageReady) {
             storageReady = result == OperationResult.Completed;
+            if (!storageReady)
+                storage.ResetForRetry();
             storageLoading.EndLoading(loadingFailure);
         }
 
@@ -162,6 +195,8 @@ public sealed partial class MainForm {
         if (!closeAfterOperation)
             UpdateActionAvailability();
         statusLabel.Text = status;
+        if (viewRefreshPending && !IsClosing)
+            WriteLog("Completed changes were kept. Choose Retry to refresh the view.");
         if (closeAfterOperation)
             BeginInvoke(Close);
     }
@@ -228,12 +263,14 @@ public sealed partial class MainForm {
         var (inventory, rows, versions, inspection) = await Task.Run(() => {
             ShaderInventory inventory = ShaderFiles.InspectPackages(state, cancellationToken,
                 StorageLoadProgress.ThrottledReporter(progress, "Checking shader packages"));
-            List<GameDisplayRow> rows = PrepareGames(state, packages, cancellationToken, inventory, progress);
             cancellationToken.ThrowIfCancellationRequested();
             progress?.Report(new("Checking runtime and Vulkan"));
-            var versions = RuntimeService.Builds.ToDictionary(build => build,
-                build => GetInstalledRuntimeVersion(state, build));
-            return (inventory, rows, versions, vulkan.Inspect(state));
+            var versions = InspectRuntimes(state);
+            cancellationToken.ThrowIfCancellationRequested();
+            var inspection = vulkan.Inspect(state);
+            cancellationToken.ThrowIfCancellationRequested();
+            List<GameDisplayRow> rows = PrepareGames(state, packages, cancellationToken, progress, inspection);
+            return (inventory, rows, versions, inspection);
         }, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         if (IsClosing)
@@ -242,10 +279,6 @@ public sealed partial class MainForm {
         storageLoading.Report(new("Preparing the grid"));
         storageLabel.Text = state.Paths.Root;
         installedVersions = versions;
-        versionsLabel.Text = string.Join("   \u2022   ",
-            versions.Select(item => $"{DisplayNames.For(item.Key)}: {item.Value}"));
-        runtimeStatusLabel.Text = $"Standard: {versions[RuntimeBuild.Standard]}   |   " +
-            $"Add-on: {versions[RuntimeBuild.FullAddon]}";
         RefreshRuntimeUpdateNotice();
         if (lastVulkanBuild != state.VulkanBuild)
             vulkanBuildSelector.SelectedItem = state.VulkanBuild;

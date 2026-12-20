@@ -32,6 +32,14 @@ public sealed partial class VulkanService {
                 unavailableExecutables.Add(game.Executable);
         }
 
+        // A replaced registration can leave references to another installer's old directory.
+        // Detach those records without opening the orphaned files.
+        var stale = state.OwnedVulkanApps.Select(entry => entry.Path)
+            .Where(path => !IsRegisteredAppList(layers, path)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        state.OwnedVulkanApps.RemoveAll(entry => stale.Contains(entry.Path));
+        foreach (string path in stale)
+            ReportDetachedList(transaction, path);
+
         VulkanAppEntry[] owned = state.OwnedVulkanApps.Where(entry =>
             !unavailableExecutables.Contains(entry.Executable) && (selectedGame == null
                 || SameAbsolutePath(entry.Executable, selectedGame.Executable)
@@ -82,21 +90,27 @@ public sealed partial class VulkanService {
         if (paths.Length == 0)
             return;
 
-        // API switches must succeed completely. Unregister can keep and report an inaccessible list.
+        // API switches must update active lists. Unregister can keep and report an inaccessible list.
         List<RegisteredLayer> layers;
         try {
             layers = RegisteredLayers();
         } catch (Exception error) when (result != null && IsLayerInspectionError(error)) {
             result.PreservedFiles.AddRange(paths);
+            state.OwnedVulkanApps.RemoveAll(entry => SameAbsolutePath(entry.Executable, game.Executable));
             return;
         }
 
         foreach (string path in paths) {
+            if (!IsRegisteredAppList(layers, path)) {
+                if (result != null)
+                    result.PreservedFiles.Add(path);
+                else
+                    ReportDetachedList(transaction, path);
+                continue;
+            }
+
             EditableAppList list;
             try {
-                if (!IsRegisteredAppList(layers, path))
-                    throw new IOException("Cannot verify the registered Vulkan application list: " + path);
-
                 list = new EditableAppList(path);
             } catch (Exception error) when (result != null
                 && (error is InvalidDataException || LocalFiles.IsPathError(error))) {
@@ -109,13 +123,14 @@ public sealed partial class VulkanService {
                 if (result == null)
                     throw new IOException("The Vulkan application list changed during the operation: " + path);
                 result.PreservedFiles.Add(path);
-                continue;
             }
-
-            state.OwnedVulkanApps.RemoveAll(entry => SameAbsolutePath(entry.Executable, game.Executable)
-                && SameAbsolutePath(entry.Path, path));
         }
+
+        state.OwnedVulkanApps.RemoveAll(entry => SameAbsolutePath(entry.Executable, game.Executable));
     }
+
+    private static void ReportDetachedList(FileTransaction transaction, string path) =>
+        transaction.ReportWarning("Detached an unregistered Vulkan application list. The file was preserved: " + path);
 
     private static string AppListPath(string directory) => Path.Combine(directory, "ReShadeApps.ini");
 
@@ -130,7 +145,7 @@ public sealed partial class VulkanService {
         ? ReadAppEntries(ConfigurationService.ReadConfiguration(path)) : [];
 
     // An empty final field would become an escaped comma when the next game is appended.
-    internal static string[] ReadAppEntries(IniDocument document) => IniDocument.Split(document.Get("", "Apps"))
+    internal static string[] ReadAppEntries(IniDocument document) => document.GetList("", "Apps")
         .Where(application => !string.IsNullOrWhiteSpace(application)).ToArray();
 
     private sealed class EditableAppList {

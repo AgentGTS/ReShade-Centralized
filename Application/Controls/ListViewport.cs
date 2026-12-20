@@ -12,13 +12,13 @@ internal static class ListViewport {
             list.Items.Clear();
             list.Items.AddRange(items);
             updateExtent?.Invoke();
+            if (items.Length == 0)
+                return;
 
             int selectedIndex = Find(selected);
             list.SelectedIndex = selectedIndex >= 0 ? selectedIndex : missingSelection;
-            if (items.Length > 0) {
-                int restoredTop = Find(top);
-                list.TopIndex = restoredTop >= 0 ? restoredTop : Math.Clamp(topIndex, 0, items.Length - 1);
-            }
+            int restoredTop = selectedIndex < 0 && missingSelection >= 0 ? missingSelection : Find(top);
+            list.TopIndex = restoredTop >= 0 ? restoredTop : Math.Clamp(topIndex, 0, items.Length - 1);
         } finally {
             list.EndUpdate();
         }

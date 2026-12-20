@@ -54,15 +54,16 @@ public sealed partial class MainForm {
         if (!storageReady) {
             selectedPackageIds.Clear();
             selectedPackageIds.UnionWith(state.SelectedPackages);
-            if (selectedPackageIds.Count == 0) {
+            if (selectedPackageIds.Count == 0)
                 selectedPackageIds.UnionWith(state.Packages.Select(package => package.Id));
-                selectedPackageIds.UnionWith(catalog.Where(package => package.Enabled).Select(package => package.Id));
-            }
             selectedPackageIds.UnionWith(displayedPackages.Where(package => package.InstalledOnly)
                 .Select(package => package.Id));
         }
 
         if (catalog.Count > 0) {
+            // The first usable catalog may arrive via Refresh after an offline start.
+            if (selectedPackageIds.Count == 0 && state.SelectedPackages.Count == 0 && state.Packages.Count == 0)
+                selectedPackageIds.UnionWith(catalog.Where(package => package.Enabled).Select(package => package.Id));
             selectedPackageIds.IntersectWith(displayedPackages.Select(package => package.Id));
             selectedPackageIds.UnionWith(ShaderDependencies.RequiredSelections(displayedPackages, selectedPackageIds));
         }

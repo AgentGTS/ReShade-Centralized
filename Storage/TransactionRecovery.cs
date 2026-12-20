@@ -33,7 +33,36 @@ public static partial class TransactionRecovery {
             ReadEvents(events, journal);
 
         ValidateJournal(journal);
+        ValidateOwner(directory, journal);
         return journal;
+    }
+
+    private static void ValidateOwner(string directory, TransactionJournal journal) {
+        string recovery = Directory.GetParent(NormalizePath(directory))!.FullName;
+        if (journal.RecoveryDirectory != null) {
+            if (ValidatedFullPath(journal.RecoveryDirectory) is not { } recorded || !Same(recorded, recovery))
+                throw new InvalidDataException("This recovery journal belongs to another storage folder. " +
+                    "Open it at its original location. Recovery data was kept: " + directory);
+            return;
+        }
+
+        // Older pending journals have no root field. Require evidence in their own file or registration records,
+        // including a link pointing into the store when only game-side files had changed.
+        if (journal.Status != Pending || (journal.Files.Count == 0 && journal.Registry.Count == 0))
+            return;
+
+        string root = Directory.GetParent(recovery)!.FullName;
+        CentralPaths paths = CentralPaths.At(root);
+        string[] folders = [.. paths.Directories(), Path.Combine(root, "Vulkan"), Path.Combine(root, "Backups")];
+        bool InStore(string? path) => ValidatedFullPath(path) is { } fullPath
+            && (Same(fullPath, Path.Combine(root, "ReShadeCentralized.json"))
+                || folders.Any(folder => IsBelow(fullPath, folder)));
+
+        if (!journal.Files.Any(file => InStore(file.Path) || InStore(file.LinkTarget))
+            && !journal.Mutations.Any(change => change.Kind == FileMutationKind.SymbolicLink && InStore(change.Value))
+            && !journal.Registry.Any(entry => InStore(entry.Registration.Manifest)))
+            throw new InvalidDataException("Cannot verify the original storage folder of this older pending " +
+                "transaction. Recovery data was kept for manual review: " + directory);
     }
 
     private static void ReadEvents(string path, TransactionJournal journal) {
@@ -86,6 +115,7 @@ public static partial class TransactionRecovery {
 
         foreach (FileMutation mutation in journal.Mutations) {
             if (mutation == null || ValidatedFullPath(mutation.Path) is not { } path || !paths.Contains(path)
+                || (mutation.FileId != null || mutation.StagedPath != null) && !ValidStaging(mutation, path)
                 || mutation.Kind switch {
                     FileMutationKind.Missing => mutation.Value != null,
                     FileMutationKind.Contents => !IsHash(mutation.Value),
@@ -105,6 +135,15 @@ public static partial class TransactionRecovery {
             throw new InvalidDataException("A recovery registry mutation record is invalid.");
     }
 
+    private static bool ValidStaging(FileMutation mutation, string path) {
+        if (mutation.Kind == FileMutationKind.Missing || mutation.FileId is not { Length: 24 or 48 } id
+            || !id.All(Uri.IsHexDigit) || ValidatedFullPath(mutation.StagedPath) is not { } staged)
+            return false;
+        return staged.Length == path.Length + 37 && staged.StartsWith(path + ".", StringComparison.OrdinalIgnoreCase)
+            && staged.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)
+            && Guid.TryParseExact(staged.AsSpan(path.Length + 1, 32), "N", out _);
+    }
+
     private static string? ValidatedFullPath(string? path) {
         if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)
             || path.StartsWith(@"\\?\", StringComparison.Ordinal)
@@ -112,10 +151,9 @@ public static partial class TransactionRecovery {
             return null;
 
         try {
-            string root = Path.GetPathRoot(path)!;
-            string contained = Contained(root, path[root.Length..]);
+            string contained = ContainedAbsolutePath(path);
             return Same(contained, path) ? Path.GetFullPath(path) : null;
-        } catch (Exception error) when (error is ArgumentException or IOException or NotSupportedException) {
+        } catch (Exception error) when (error is InvalidDataException || LocalFiles.IsPathError(error)) {
             return null;
         }
     }
@@ -171,6 +209,15 @@ public static partial class TransactionRecovery {
         foreach ((FileSnapshot item, IEnumerable<FileMutation> claims) in restore)
             RestoreFile(item, claims, directory);
 
+        foreach (FileMutation mutation in journal.Mutations) {
+            if (mutation.StagedPath is { } staged && Occupied(staged)) {
+                CheckParents(staged);
+                if (ReadFileState(staged) is { } state && mutation.State.Matches(state.ResolveLink(staged))
+                    && FileTransaction.FileIdentity(staged) == mutation.FileId)
+                    FileTransaction.DeleteClaimedFile(staged, mutation.State);
+            }
+        }
+
         foreach (RegistrySnapshot item in journal.Registry.AsEnumerable().Reverse()) {
             int? current = EnsureRegistryCanRestore(item, journal, registry!);
             if (current != item.PreviousValue)
@@ -197,9 +244,13 @@ public static partial class TransactionRecovery {
 
             current = current.ResolveLink(path);
             if (current.Kind == FileMutationKind.Missing
-                || current.Kind == FileMutationKind.Contents && current.Value == snapshot.ExpectedModifiedHash
-                || claims.Any(claim => claim.State.Matches(current)))
+                || current.Kind == FileMutationKind.Contents && current.Value == snapshot.ExpectedModifiedHash)
                 return current;
+            foreach (FileMutation claim in claims) {
+                if (claim.State.Matches(current)
+                    && (claim.FileId == null || FileTransaction.FileIdentity(path) == claim.FileId))
+                    return claim.State;
+            }
         }
 
         throw new IOException("Cannot restore " + path +
@@ -223,8 +274,8 @@ public static partial class TransactionRecovery {
         RegistrySnapshot snapshot, TransactionJournal journal, ILayerRegistry registry) {
         int? current = registry.Read(snapshot.Registration);
         if (current != snapshot.PreviousValue
-            && !journal.RegistryMutations.Any(item => item.Registration == snapshot.Registration && item.Value == current))
-        {
+            && !journal.RegistryMutations.Any(item =>
+                item.Registration == snapshot.Registration && item.Value == current)) {
             throw new IOException("A Vulkan registry value changed outside the app; recovery data was retained: " +
                 snapshot.Registration.Manifest);
         }
@@ -305,9 +356,8 @@ public static partial class TransactionRecovery {
             }
 
             Directory.Delete(directory);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
-        {
+        } catch (Exception error) when (error is IOException or UnauthorizedAccessException
+            or InvalidDataException or JsonException) {
             ReportWarning(reportWarning, "Could not remove temporary recovery data: " + directory + ". " + error.Message);
         }
     }
@@ -320,6 +370,8 @@ public static partial class TransactionRecovery {
             return;
 
         CheckDirectory(recovery);
+        // Reject copied or ambiguous journals before replaying or cleaning any transaction in this store.
+        var transactions = new List<(string Directory, TransactionJournal? Journal)>();
         foreach (string directory in Directory.GetDirectories(recovery).OrderDescending()) {
             CheckDirectory(directory);
             if (!RecoveryFolderName().IsMatch(Path.GetFileName(directory))) {
@@ -331,7 +383,7 @@ public static partial class TransactionRecovery {
             if (!Occupied(journalPath)) {
                 string[] entries = Directory.GetFileSystemEntries(directory);
                 if (entries.Length == 0) {
-                    Cleanup(directory, reportWarning);
+                    transactions.Add((directory, null));
                     continue;
                 }
 
@@ -343,8 +395,11 @@ public static partial class TransactionRecovery {
                 }
             }
 
-            TransactionJournal journal = ReadJournal(directory);
-            if (journal.Status == Pending)
+            transactions.Add((directory, ReadJournal(directory)));
+        }
+
+        foreach ((string directory, TransactionJournal? journal) in transactions) {
+            if (journal?.Status == Pending)
                 Rollback(directory, registry, journal);
 
             Cleanup(directory, reportWarning);
@@ -383,6 +438,7 @@ public sealed class TransactionJournal {
     internal const string Restored = "restored";
 
     public string Description { get; set; } = "";
+    public string? RecoveryDirectory { get; set; }
 
     [JsonRequired]
     public string Status { get; set; } = Pending;
@@ -394,7 +450,7 @@ public sealed class TransactionJournal {
 
     internal void Add(JournalEvent? entry) {
         switch (entry?.File, entry?.Registry, entry?.Mutation, entry?.RegistryMutation) {
-            case ({ } file, null, null, null):
+            case (FileSnapshot file, null, null, null):
                 Files.Add(file);
                 break;
             case (null, { } registry, null, null):
@@ -403,8 +459,11 @@ public sealed class TransactionJournal {
             case (null, null, { } mutation, null):
                 Mutations.Add(mutation);
                 break;
-            case (null, null, null, { } registryMutation):
-                RegistryMutations.Add(registryMutation);
+            case (null, var previous, null, { } change)
+                when previous == null || previous.Registration == change.Registration:
+                if (previous != null)
+                    Registry.Add(previous);
+                RegistryMutations.Add(change);
                 break;
             default:
                 throw new InvalidDataException("A transaction event must describe one change.");
@@ -422,11 +481,13 @@ public sealed class FileMutation {
     public string Path { get; set; } = "";
     public FileMutationKind Kind { get; set; }
     public string? Value { get; set; }
+    public string? FileId { get; set; }
+    public string? StagedPath { get; set; }
 
-    internal FileState State => new(Kind, Value);
+    internal FileState State => new(Kind, Value, FileId);
 }
 
-internal readonly record struct FileState(FileMutationKind Kind, string? Value) {
+internal readonly record struct FileState(FileMutationKind Kind, string? Value, string? FileId = null) {
     internal FileState ResolveLink(string path) => Kind == FileMutationKind.SymbolicLink
         ? this with { Value = Path.GetFullPath(Value!, Path.GetDirectoryName(path)!) } : this;
 

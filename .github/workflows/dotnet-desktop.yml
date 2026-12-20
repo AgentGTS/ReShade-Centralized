@@ -27,6 +27,26 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Test solution
+        timeout-minutes: 10
+        run: |
+          dotnet test "ReShade Centralized.sln" -c Release --blame-hang-timeout 2m --blame-hang-dump-type none `
+            --logger "trx;LogFileName=tests.trx" --results-directory $env:RUNNER_TEMP
+          $status = $LASTEXITCODE
+          $report = Join-Path $env:RUNNER_TEMP 'tests.trx'
+          $run = if (Test-Path -LiteralPath $report) { ([xml](Get-Content -LiteralPath $report -Raw)).TestRun }
+          $counts = $run.ResultSummary.Counters
+          if ([int]$counts.executed -eq 0) {
+            '### No tests ran. Check the Test solution log.' >> $env:GITHUB_STEP_SUMMARY
+            exit 1
+          }
+          $skipped = [int]$counts.total - [int]$counts.executed
+          "### Tests — $($counts.passed) passed, $($counts.failed) failed, $skipped skipped" >> $env:GITHUB_STEP_SUMMARY
+          foreach ($test in $run.Results.UnitTestResult | Where-Object outcome -eq 'Failed') {
+            "- <code>$([Net.WebUtility]::HtmlEncode($test.testName))</code>" >> $env:GITHUB_STEP_SUMMARY
+          }
+          exit $status
+
       - name: Build and publish release
         run: ./Publish.ps1
 

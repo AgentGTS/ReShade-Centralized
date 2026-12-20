@@ -132,7 +132,7 @@ public sealed partial class MainForm {
 
     private static List<GameDisplayRow> PrepareGames(
         ManagerState state, IReadOnlyList<ShaderPackage> packages, CancellationToken cancellationToken,
-        ShaderInventory? inventory = null, IProgress<StorageLoadProgress>? progress = null) {
+        IProgress<StorageLoadProgress>? progress, VulkanInspection? inspection) {
         int gameCount = state.Games.Count;
         if (gameCount == 0)
             return [];
@@ -141,29 +141,31 @@ public sealed partial class MainForm {
         progress?.Report(new(phase, 0, gameCount));
         Action<int, int>? reportProgress = StorageLoadProgress.ThrottledReporter(progress, phase);
         var games = new List<GameDisplayRow>(gameCount);
-        IReadOnlySet<string>? installedEffects = inventory?.InstalledEffects;
+        var index = new PresetShaderCheck.EffectIndex();
         IReadOnlyDictionary<string, string>? packageSources = null;
-        string? shaderInspectionError = inventory?.EffectWarning;
-        if (shaderInspectionError == null) {
-            try {
-                installedEffects ??= PresetShaderCheck.InstalledEffects(state, cancellationToken);
-                packageSources = PresetShaderCheck.PackageSources(state, packages, cancellationToken);
-            } catch (Exception error) when (error is InvalidDataException || LocalFiles.IsPathError(error)) {
-                shaderInspectionError = "Unable to check central shader packages: " + error.Message;
-            }
+        string? shaderInspectionError = null;
+        try {
+            packageSources = PresetShaderCheck.PackageSources(state, packages, cancellationToken);
+        } catch (Exception error) when (error is InvalidDataException || LocalFiles.IsPathError(error)) {
+            shaderInspectionError = "Unable to check central shader packages: " + error.Message;
         }
 
         var availableTargets = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
         foreach (GameProfile game in state.Games) {
             cancellationToken.ThrowIfCancellationRequested();
+            RuntimeBuild? build = game.Api == RenderApi.Vulkan ? inspection?.BuildFor(game.Architecture) : game.Build;
             games.Add(new(
                 game.Id,
-                InstallationInspection.GetInstallationWarning(game, availableTargets),
+                InstallationInspection.GetInstallationWarning(state.Paths, game, availableTargets),
                 shaderInspectionError ?? PresetShaderCheck.GetWarning(
-                    game, installedEffects!, packageSources!, cancellationToken),
+                    game, index, packageSources!, cancellationToken),
                 Path.GetFileName(game.Executable),
                 game.Api == RenderApi.DXGI ? "DXGI" : DisplayNames.For(game.Api),
-                game.Build == RuntimeBuild.FullAddon ? "Standard + add-on" : DisplayNames.For(game.Build),
+                build switch {
+                    RuntimeBuild.FullAddon => "Standard + add-on",
+                    RuntimeBuild.Standard => DisplayNames.For(RuntimeBuild.Standard),
+                    _ => "Unknown"
+                },
                 game.Architecture == CpuArchitecture.X86 ? "32-bit" : "64-bit",
                 game.Executable));
 
@@ -174,7 +176,7 @@ public sealed partial class MainForm {
     }
 
     private async Task RefreshGameWarningsAsync() {
-        if (operationCancellation != null || !storageReady || IsClosing
+        if (operationCancellation != null || !storageReady || viewRefreshPending || IsClosing
             || storage.State is not { Games.Count: > 0 } state)
             return;
 
@@ -183,8 +185,11 @@ public sealed partial class MainForm {
         gameWarningRefreshCancellation = cancellation;
         List<ShaderPackage> currentCatalog = catalog;
         try {
-            List<GameDisplayRow> rows = await Task.Run(
-                () => PrepareGames(state, currentCatalog, cancellation.Token), cancellation.Token);
+            List<GameDisplayRow> rows = await Task.Run(() => {
+                VulkanInspection? inspection = state.Games.Any(game => game.Api == RenderApi.Vulkan)
+                    ? vulkan.Inspect(state) : null;
+                return PrepareGames(state, currentCatalog, cancellation.Token, null, inspection);
+            }, cancellation.Token);
             if (!cancellation.IsCancellationRequested && !IsClosing)
                 ApplyGames(rows);
         } catch (OperationCanceledException) when (cancellation.IsCancellationRequested) {

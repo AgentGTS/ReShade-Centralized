@@ -22,11 +22,19 @@ For a Vulkan game:
 3. Select **Vulkan**, review the changes, then choose **Install**.
 4. Launch the game and use ReShade's overlay to select effects and save a preset.
 
-Press **F1** or read [Help](Assets/Help.txt) for other APIs, add-ons, updates, removal and troubleshooting.
+Press **F1** in ReShade Centralized for help with other APIs, add-ons, updates, removal and troubleshooting.
 
 ## Build
 
 Requires Windows and the .NET 10 SDK.
+
+### Tests
+
+Run the suite in PowerShell from the repository folder or open **ReShade Centralized.sln** in Visual Studio and use **Test Explorer**.
+
+```powershell
+dotnet test "ReShade Centralized.sln" --configuration Release
+```
 
 ### Debug
 

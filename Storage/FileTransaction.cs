@@ -18,12 +18,14 @@ public sealed class FileTransaction : IDisposable {
     private readonly Action<string>? reportWarning;
     private readonly TransactionJournal journal = new();
     private readonly HashSet<string> captured = new(StringComparer.OrdinalIgnoreCase);
+    private bool journalWriteFailed;
 
     private static readonly JsonSerializerOptions CompactJson = new(ManagerState.Json) {
         WriteIndented = false
     };
 
     internal bool IsComplete { get; private set; }
+    internal void ReportWarning(string message) => reportWarning?.Invoke(message);
 
     public FileTransaction(
         string recovery,
@@ -32,8 +34,9 @@ public sealed class FileTransaction : IDisposable {
         Action<string>? reportWarning = null) {
         this.registry = registry;
         this.reportWarning = reportWarning;
+        journal.RecoveryDirectory = NormalizePath(recovery);
         directory = Path.Combine(
-            recovery,
+            journal.RecoveryDirectory,
             DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fffffff") + "-" + Guid.NewGuid().ToString("N")[..8]);
         CreateDirectory(directory);
         journal.Description = description;
@@ -109,27 +112,25 @@ public sealed class FileTransaction : IDisposable {
         } else {
             if (AttributesIfPresent(target) is not { } attributes || (attributes & UnsupportedFile) != 0)
                 return null;
+            if (attributes.HasFlag(FileAttributes.ReadOnly))
+                throw new UnauthorizedAccessException("Cannot replace a read-only file: " + target);
 
-            string backup = NextBackupName();
-            string backupPath = Path.Combine(directory, backup);
-            CopyAndFlush(target, backupPath, FileShare.Read);
-            string original = Hash(backupPath);
-            RecordSnapshot(new FileSnapshot { Path = target, Backup = backup, Hash = original });
+            using FileStream contents = File.OpenRead(target);
+            string original = HashStream(contents);
             if (!original.Equals(expectedHash, StringComparison.OrdinalIgnoreCase))
                 return null;
+            RecordSnapshot(new FileSnapshot { Path = target, Hash = original }, contents);
             expectedHash = original;
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
         using var temp = new TemporaryFile(target);
         string hash = stage(temp.Path);
-        if (expectedHash != null) {
+        RecordPublication(target, temp.Path, FileMutationKind.Contents, hash);
+        if (expectedHash != null)
             DeleteClaimedFile(target, new FileState(FileMutationKind.Contents, expectedHash));
-            RecordMutation(target, FileMutationKind.Missing, null);
-        }
 
         MoveWithRetry(temp.Path, target, overwrite: false);
-        RecordMutation(target, FileMutationKind.Contents, hash);
         return hash;
     }
 
@@ -142,9 +143,8 @@ public sealed class FileTransaction : IDisposable {
                 Path = path,
                 RestoreOnlyIfMissing = true,
                 LinkTarget = link,
-                Hash = contents == null ? null : expectedHash,
-                Backup = contents == null ? null : BackUpContents(contents)
-            }));
+                Hash = contents == null ? null : expectedHash
+            }, contents));
     }
 
     internal bool RewriteIfUnchanged(string path, string expectedHash, string text) {
@@ -158,18 +158,17 @@ public sealed class FileTransaction : IDisposable {
         byte[] replacement = Encoding.UTF8.GetBytes(text);
         var entry = new FileSnapshot {
             Path = path,
-            Backup = BackUpContents(contents),
             Hash = expectedHash,
             ExpectedModifiedHash = HashBytes(replacement)
         };
 
-        RecordSnapshot(entry);
+        RecordSnapshot(entry, contents);
 
         try {
             using var update = new MemoryStream(replacement, writable: false);
             ReplaceContents(contents, update);
         } catch {
-            using var backup = File.OpenRead(Path.Combine(directory, entry.Backup));
+            using var backup = File.OpenRead(Path.Combine(directory, entry.Backup!));
             ReplaceContents(contents, backup);
             throw;
         }
@@ -209,14 +208,25 @@ public sealed class FileTransaction : IDisposable {
 
     private string NextBackupName() => journal.Files.Count.ToString("D6") + ".bak";
 
-    private string BackUpContents(FileStream contents) {
-        string backupName = NextBackupName();
+    private void BackUpContents(FileStream contents, FileSnapshot snapshot) {
+        snapshot.Backup = NextBackupName();
         contents.Position = 0;
-        using var backup = new FileStream(Path.Combine(directory, backupName), FileMode.CreateNew, FileAccess.Write,
-            FileShare.None);
-        contents.CopyTo(backup);
-        backup.Flush(flushToDisk: true);
-        return backupName;
+        string path = Path.Combine(directory, snapshot.Backup);
+        using SafeFileHandle handle = CreateFileW(path, ReadWriteAccess | ReadDeleteAccess, FileShare.None,
+            0, FileMode.CreateNew, 0, 0);
+        if (handle.IsInvalid)
+            throw Win32Failure("Cannot create recovery backup: " + path);
+        using var backup = new FileStream(handle, FileAccess.Write);
+        try {
+            contents.CopyTo(backup);
+            backup.Flush(flushToDisk: true);
+            Append(new JournalEvent { File = snapshot });
+        } catch {
+            // Even a complete copy is unclaimed if the journal append fails.
+            byte deleteFile = 1;
+            SetFileInformationByHandle(handle, 4, ref deleteFile, 1);
+            throw;
+        }
     }
 
     private static void ReplaceContents(FileStream contents, Stream source) {
@@ -277,6 +287,8 @@ public sealed class FileTransaction : IDisposable {
         FileAttributes attributes = File.GetAttributes(handle);
         if (attributes.HasFlag(FileAttributes.Directory))
             return false;
+        if (expected.FileId != null && FileIdentity(handle) != expected.FileId)
+            return false;
 
         bool reparse = attributes.HasFlag(FileAttributes.ReparsePoint);
         string? link = expected.Kind == FileMutationKind.SymbolicLink && reparse ? ReadLockedLink(handle) : null;
@@ -312,6 +324,42 @@ public sealed class FileTransaction : IDisposable {
     private static IOException Win32Failure(string message) =>
         new(message, new Win32Exception(Marshal.GetLastWin32Error()));
 
+    internal static string FileIdentity(string path) {
+        using SafeFileHandle handle = OpenLockedFile(path, 0, "Cannot identify transaction file");
+        return FileIdentity(handle);
+    }
+
+    private static string FileIdentity(SafeFileHandle handle) {
+        // FILE_ID_INFO consists of the volume serial and the file's 128-bit identifier.
+        byte[] identity = new byte[24];
+        if (GetFileInformationByHandleEx(handle, 18, identity, identity.Length)
+            && identity.AsSpan(8).ContainsAnyExcept((byte)0))
+            return Convert.ToHexString(identity);
+
+        // Some file systems expose only the older 64-bit file index.
+        if (!GetFileInformationByHandle(handle, out FileIndex legacy))
+            throw Win32Failure("Cannot identify the transaction file on this volume.");
+        if (legacy.High == 0 && legacy.Low == 0)
+            throw new IOException("The volume does not provide a usable file identifier for safe recovery.");
+        return $"{legacy.Volume:X8}{legacy.High:X8}{legacy.Low:X8}";
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 52)]
+    private struct FileIndex {
+        [FieldOffset(28)] public uint Volume;
+        [FieldOffset(44)] public uint High;
+        [FieldOffset(48)] public uint Low;
+    }
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileIndex information);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandleEx(
+        SafeFileHandle handle, int informationClass, [Out] byte[] information, int size);
+
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DeviceIoControl(
@@ -342,8 +390,10 @@ public sealed class FileTransaction : IDisposable {
 
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         string absoluteTarget = Path.GetFullPath(target);
-        File.CreateSymbolicLink(path, absoluteTarget);
-        RecordMutation(path, FileMutationKind.SymbolicLink, absoluteTarget);
+        using var temp = new TemporaryFile(path);
+        File.CreateSymbolicLink(temp.Path, absoluteTarget);
+        RecordPublication(path, temp.Path, FileMutationKind.SymbolicLink, absoluteTarget);
+        MoveWithRetry(temp.Path, path, overwrite: false);
         if (Link(path) == null || !Same(new FileInfo(path).ResolveLinkTarget(true)!.FullName, target))
             throw new IOException("Could not verify symbolic link: " + path);
     }
@@ -352,21 +402,30 @@ public sealed class FileTransaction : IDisposable {
         EnsureActive();
         if (registry == null)
             throw new InvalidOperationException("No registry backend.");
+        if (!TrySetRegistry(key, registry.Read(key), value))
+            throw new IOException("The Vulkan registry value changed during this operation: " + key.Manifest);
+    }
 
-        RegistrySnapshot? snapshot = journal.Registry.Find(item => item.Registration == key);
-        if (snapshot == null) {
-            snapshot = new RegistrySnapshot(key, registry.Read(key));
-            Append(new JournalEvent { Registry = snapshot });
-        }
+    public bool TrySetRegistry(LayerRegistration key, int? expected, int? value) {
+        EnsureActive();
+        if (registry == null)
+            throw new InvalidOperationException("No registry backend.");
 
         RegistryMutation? last = journal.RegistryMutations.LastOrDefault(item => item.Registration == key);
-        int? expected = last == null ? snapshot.PreviousValue : last.Value;
-        if (registry.Read(key) != expected)
-            throw new IOException("The Vulkan registry value changed during this operation: " + key.Manifest);
+        if ((last != null && last.Value != expected) || registry.Read(key) != expected)
+            return false;
+        if (expected == value)
+            return true;
+
+        var intent = new JournalEvent {
+            Registry = last == null ? new RegistrySnapshot(key, expected) : null,
+            RegistryMutation = new RegistryMutation(key, value)
+        };
+        if (!Append(intent, () => registry.Read(key) == expected))
+            return false;
 
         registry.Write(key, value);
-        var mutation = new RegistryMutation(key, value);
-        Append(new JournalEvent { RegistryMutation = mutation });
+        return true;
     }
 
     public void Commit() {
@@ -379,16 +438,29 @@ public sealed class FileTransaction : IDisposable {
     private void EnsureActive() {
         if (IsComplete)
             throw new InvalidOperationException("This file transaction has already completed.");
+        if (journalWriteFailed)
+            throw new IOException("The recovery journal could not be written. The transaction must roll back.");
     }
 
-    private void RecordSnapshot(FileSnapshot snapshot) {
-        Append(new JournalEvent { File = snapshot });
+    private void RecordSnapshot(FileSnapshot snapshot, FileStream? contents = null) {
+        if (contents == null)
+            Append(new JournalEvent { File = snapshot });
+        else
+            BackUpContents(contents, snapshot);
         captured.Add(snapshot.Path);
     }
 
-    private void RecordMutation(string path, FileMutationKind kind, string? value) {
-        var mutation = new FileMutation { Path = path, Kind = kind, Value = value };
-        Append(new JournalEvent { Mutation = mutation });
+    private void RecordPublication(string path, string staged, FileMutationKind kind, string value) {
+        // A same-directory rename preserves identity. An unrelated file can have the same contents or link target.
+        Append(new JournalEvent {
+            Mutation = new FileMutation {
+                Path = path,
+                Kind = kind,
+                Value = value,
+                FileId = FileIdentity(staged),
+                StagedPath = staged
+            }
+        });
     }
 
     private static void WriteTemporaryFile(string path, byte[] bytes) {
@@ -403,14 +475,31 @@ public sealed class FileTransaction : IDisposable {
         file.Flush(flushToDisk: true);
     }
 
-    private void Append(JournalEvent entry) {
+    private bool Append(JournalEvent entry, Func<bool>? stillValid = null) {
+        EnsureActive();
+        journalWriteFailed = true;
         string path = Path.Combine(directory, TransactionJournal.EventFileName);
         CheckTransactionFile(path);
         using var events = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
-        JsonSerializer.Serialize(events, entry, CompactJson);
-        events.WriteByte((byte)'\n');
-        events.Flush(flushToDisk: true);
-        journal.Add(entry);
+        long start = events.Position;
+        bool accepted = false;
+        try {
+            JsonSerializer.Serialize(events, entry, CompactJson);
+            events.WriteByte((byte)'\n');
+            events.Flush(flushToDisk: true);
+            accepted = stillValid == null || stillValid();
+            if (accepted)
+                journal.Add(entry);
+        } finally {
+            if (!accepted) {
+                // Retract a rejected intent while we still hold the writer. A second append
+                // could fail and wrongly claim an outside registry change during rollback.
+                events.SetLength(start);
+                events.Flush(flushToDisk: true);
+            }
+        }
+        journalWriteFailed = false;
+        return accepted;
     }
 
     private void Flush() => WriteJournal(Path.Combine(directory, TransactionJournal.JournalFileName), journal);

@@ -36,6 +36,8 @@ public sealed class StateStore(string applicationDirectory) {
         loadedStateHash = null;
     }
 
+    internal void ResetLoadedState() => loadedStateHash = null;
+
     private string ValidateDirectory(string directory) {
         if (string.IsNullOrWhiteSpace(directory) || !Path.IsPathFullyQualified(directory))
             throw new InvalidDataException("Select an absolute central storage folder path.");
@@ -43,10 +45,7 @@ public sealed class StateStore(string applicationDirectory) {
         if (directory.StartsWith(@"\\?\", StringComparison.Ordinal)
             || directory.StartsWith(@"\\.\", StringComparison.Ordinal))
             throw new InvalidDataException("Device paths cannot be used for central storage.");
-        string filesystemRoot = Path.GetPathRoot(directory)!;
-        string path = LocalFiles.Contained(filesystemRoot, directory[filesystemRoot.Length..]);
-        if (LocalFiles.Same(path, filesystemRoot))
-            throw new InvalidDataException("Choose a central storage folder below the drive or share root.");
+        string path = LocalFiles.ContainedAbsolutePath(directory);
 
         if (LocalFiles.Same(path, appDirectory) || LocalFiles.IsBelow(path, appDirectory)) {
             throw new InvalidDataException("Choose central storage outside the app folder so deleting the app " +
@@ -78,6 +77,31 @@ public sealed class StateStore(string applicationDirectory) {
         }
     }
 
+    private byte[] ReadSettings() {
+        using FileStream stream = File.OpenRead(StatePath);
+        return LocalFiles.ReadLimitedBytes(stream, 64 * 1024 * 1024,
+            "Central storage settings exceed the 64 MB safety limit.");
+    }
+
+    internal void CheckRecoveryLocation() {
+        if (!Directory.Exists(Recovery) || !RegularFileExists(StatePath))
+            return;
+
+        LocalFiles.CheckDirectory(Recovery);
+        if (!Directory.EnumerateDirectories(Recovery).Any())
+            return;
+
+        string root;
+        try {
+            root = StateMigration.ReadRoot(ConfigurationService.ReadConfigurationText(ReadSettings()));
+        } catch (Exception error) when (error is JsonException or InvalidDataException) {
+            // An interrupted save can leave unreadable settings. Recovery still validates its own location.
+            return;
+        }
+
+        StateMigration.ValidateRoot(root, DirectoryPath);
+    }
+
     internal ManagerState? Load(out IReadOnlyList<string> repairs, out byte[] originalContents) {
         try {
             if (!RegularFileExists(StatePath)) {
@@ -87,9 +111,7 @@ public sealed class StateStore(string applicationDirectory) {
                 return null;
             }
 
-            using FileStream stream = File.OpenRead(StatePath);
-            originalContents = LocalFiles.ReadLimitedBytes(stream, 64 * 1024 * 1024,
-                "Central storage settings exceed the 64 MB safety limit.");
+            originalContents = ReadSettings();
             ManagerState state = StateMigration.Read(
                 ConfigurationService.ReadConfigurationText(originalContents), DirectoryPath, out repairs);
 

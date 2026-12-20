@@ -48,27 +48,22 @@ internal sealed class GameDialog : Form {
     private readonly Button installButton;
     private readonly ThemedCheckBox replaceConfirmation = new() {
         Text = "Replace the listed files or links; keep existing link targets",
+        AccessibleDescription = GameFiles.ReplacementWarning,
         ForeColor = DarkTheme.Text,
         CheckAlign = ContentAlignment.MiddleRight,
         AutoSize = true,
         Visible = false,
         Margin = new Padding(0, 0, 24, 0)
     };
-    private readonly TableLayoutPanel warningPanel = NoticePanel();
-    private readonly Panel warningViewport = new() {
-        Dock = DockStyle.Fill,
-        Margin = Padding.Empty
-    };
-
-    private readonly Label warningText = new() {
+    private readonly Label replacementWarning = new() {
+        Text = GameFiles.ReplacementWarning,
         AutoSize = true,
-        UseMnemonic = false,
-        UseCompatibleTextRendering = true,
-        Dock = DockStyle.Top,
-        Margin = Padding.Empty,
-        AccessibleName = "Installation changes"
+        Dock = DockStyle.Fill,
+        Margin = new Padding(0, 16, 0, 0),
+        Visible = false
     };
-
+    private readonly TableLayoutPanel warningPanel = NoticePanel();
+    private readonly TextBox warningText = DialogLayout.ReadOnlyText("Installation changes");
 
     public GameDialog(ManagerState state, GameProfile? game = null) {
         original = game ?? new();
@@ -82,7 +77,7 @@ internal sealed class GameDialog : Form {
         layout.Dock = DockStyle.Top;
         layout.AutoSizeMode = AutoSizeMode.GrowAndShrink;
         layout.Padding = Padding.Empty;
-        frame = DialogLayout.FillColumn(new(SizeType.Percent, 100), new(SizeType.AutoSize));
+        frame = DialogLayout.FillColumn(new(SizeType.Percent, 100), new(SizeType.AutoSize), new(SizeType.AutoSize));
         frame.Padding = new Padding(24);
         contentViewport = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
         contentViewport.Controls.Add(layout);
@@ -94,7 +89,7 @@ internal sealed class GameDialog : Form {
             api.SelectedItem is RenderApi.Vulkan ? state.VulkanBuild : original.Build;
         build.Format += (_, e) => {
             if (api.SelectedItem is RenderApi.Vulkan && e.ListItem is RuntimeBuild runtimeBuild)
-                e.Value = $"{DisplayNames.For(runtimeBuild)} (Global)";
+                e.Value = $"{DisplayNames.For(runtimeBuild)} (app-owned layers)";
         };
 
         AddNotice(detectionPanel, detectionIcon, detectionHint, Padding.Empty);
@@ -110,14 +105,13 @@ internal sealed class GameDialog : Form {
             Color color = warningText.ForeColor == DarkTheme.Warning ? DarkTheme.Warning : DarkTheme.Accent;
             StatusIcon.Draw(e.Graphics, warningIcon.ClientRectangle, color, ApiCheckState.Detected);
         };
-        warningViewport.Controls.Add(warningText);
-        AddNotice(warningPanel, warningIcon, warningViewport, new Padding(0, 8, 0, 0));
+        AddNotice(warningPanel, warningIcon, warningText, new Padding(0, 8, 0, 0));
         DialogLayout.Row(layout, "Graphics API", api, margin: new Padding(0, 16, 0, 0));
         buildLabel = DialogLayout.Row(layout, "Build", build, margin: new Padding(0, 16, 0, 0))!;
         buttons = DialogLayout.Buttons(this, editing ? "Repair" : game == null ? "Install" : "Manage");
         installButton = (Button)AcceptButton!;
-        frame.Controls.Add(buttons, 0, 1);
-        buttons.Margin = new Padding(0, 24, 0, 0);
+        frame.Controls.Add(replacementWarning, 0, 1);
+        frame.Controls.Add(buttons, 0, 2);
         foreach (Control button in buttons.Controls) {
             button.Margin = button == installButton ? Padding.Empty : new Padding(0, 0, 8, 0);
         }
@@ -129,6 +123,9 @@ internal sealed class GameDialog : Form {
                 replaceConfirmation.Margin = margin;
         };
         DarkTheme.Apply(this);
+        replacementWarning.ForeColor = DarkTheme.Warning;
+        warningText.BorderStyle = BorderStyle.None;
+        warningText.BackColor = BackColor;
         Shown += (_, _) => UpdateDialogSize();
         ResizeEnd += (_, _) => UpdateDialogSize();
         detectionHint.LinkClicked += async (_, _) => await DetectApiAsync();
@@ -193,7 +190,7 @@ internal sealed class GameDialog : Form {
             build.SelectedItem = nonVulkanBuild.HasValue ? nonVulkanBuild.Value : BuildPlaceholder;
 
         build.Enabled = !vulkan;
-        buildLabel.Text = vulkan ? "Global build" : "Build";
+        buildLabel.Text = vulkan ? "Preferred build" : "Build";
         UpdateInstallationNotice();
     }
 
@@ -260,10 +257,12 @@ internal sealed class GameDialog : Form {
         string path = executable.Text.Trim();
         ExistingInstallationNotice? notice = null;
         InstallationPlan? plan = null;
+        bool confirm = false;
         try {
             if (path.Length > 0 && api.SelectedItem is RenderApi && build.SelectedItem is RuntimeBuild) {
                 plan = InstallationPlanner.CreatePlan(state, Result());
-                notice = new(plan.Describe(), plan.Conflict != null);
+                confirm = plan.RequiresConfirmation && plan.Conflict == null;
+                notice = new(plan.Describe(includeReplacementWarning: !confirm), plan.Conflict != null);
             } else if (PortableExecutable.GetValidatedGamePath(path) is { } executablePath) {
                 notice = InstallationInspection.InspectDirectory(Path.GetDirectoryName(executablePath)!,
                     api.SelectedItem as RenderApi?, managedLinks, file => new GameFileInspection(file));
@@ -277,10 +276,12 @@ internal sealed class GameDialog : Form {
             replaceConfirmation.Checked = false;
 
         ReviewedPlan = plan;
-        replaceConfirmation.Visible = plan?.RequiresConfirmation == true && plan.Conflict == null;
+        replaceConfirmation.Visible = confirm;
+        replacementWarning.Visible = confirm;
+        buttons.Margin = new Padding(0, LogicalToDeviceUnits(confirm ? 8 : 24), 0, 0);
         UpdateInstallButton();
         warningText.Text = (notice?.Message ?? "").ReplaceLineEndings(Environment.NewLine);
-        warningText.ForeColor = notice?.BlocksInstallation == true || plan?.RequiresConfirmation == true ?
+        warningText.ForeColor = notice?.BlocksInstallation == true || confirm ?
             DarkTheme.Warning : DarkTheme.Muted;
         warningPanel.Visible = notice != null;
         warningPanel.Invalidate(true);
@@ -297,7 +298,7 @@ internal sealed class GameDialog : Form {
     }
 
     protected override bool ProcessDialogKey(Keys keyData) {
-        if (keyData == Keys.Enter && executable.ContainsFocus)
+        if (keyData == Keys.Enter && (executable.ContainsFocus || warningText.ContainsFocus))
             return true;
 
         return base.ProcessDialogKey(keyData);
@@ -350,7 +351,7 @@ internal sealed class GameDialog : Form {
             while (true);
 
             if (preferredHeight > maxHeight && warningPanel.Visible) {
-                int availableHeight = Math.Max(1, warningViewport.Height - (preferredHeight - maxHeight));
+                int availableHeight = Math.Max(1, warningText.Height - (preferredHeight - maxHeight));
                 SizeContent(availableHeight);
                 preferredHeight = PreferredClientHeight();
             }
@@ -369,7 +370,8 @@ internal sealed class GameDialog : Form {
     }
 
     private int PreferredClientHeight() =>
-        layout.PreferredSize.Height + buttons.PreferredSize.Height + buttons.Margin.Vertical + frame.Padding.Vertical;
+        layout.PreferredSize.Height + buttons.PreferredSize.Height + buttons.Margin.Vertical + frame.Padding.Vertical
+        + (replacementWarning.Visible ? replacementWarning.Height + replacementWarning.Margin.Vertical : 0);
 
     private void SizeContent(int? warningHeightLimit = null) {
         foreach (ComboBox selector in new ComboBox[] { api, build }) {
@@ -381,23 +383,12 @@ internal sealed class GameDialog : Form {
 
         int fieldWidth = Math.Max(1, contentViewport.ClientSize.Width - (int)layout.ColumnStyles[0].Width);
         int warningWidth = Math.Max(1, fieldWidth - (int)warningPanel.ColumnStyles[0].Width);
-        int lineLimit = (int)Math.Ceiling(warningText.Font.GetHeight(DeviceDpi) * MaximumWarningLines);
+        int lineLimit = warningText.Font.Height * MaximumWarningLines;
         int maxWarningHeight = Math.Min(lineLimit, warningHeightLimit ?? lineLimit);
-        warningViewport.AutoScroll = false;
-        warningViewport.AutoScrollPosition = Point.Empty;
-        warningText.MaximumSize = new Size(warningWidth, 0);
-        int textHeight = warningText.GetPreferredSize(new Size(warningWidth, 0)).Height;
-        bool scrollWarning = textHeight > maxWarningHeight;
-        if (scrollWarning) {
-            warningText.MaximumSize = new Size(
-                Math.Max(1, warningWidth - SystemInformation.VerticalScrollBarWidth),
-                0);
-            textHeight = warningText.PreferredSize.Height;
-        }
-
-        warningViewport.MaximumSize = new Size(0, maxWarningHeight);
-        warningViewport.Height = Math.Min(textHeight, maxWarningHeight);
-        warningViewport.AutoScroll = scrollWarning;
+        int textHeight = TextRenderer.MeasureText(warningText.Text, warningText.Font, new Size(warningWidth, 0),
+            TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPrefix).Height;
+        warningText.Height = Math.Min(textHeight, maxWarningHeight);
+        warningText.ScrollBars = textHeight > maxWarningHeight ? ScrollBars.Vertical : ScrollBars.None;
         detectionHint.MaximumSize = new Size(
             Math.Max(1, fieldWidth - (int)detectionPanel.ColumnStyles[0].Width), 0);
         layout.Width = contentViewport.ClientSize.Width;

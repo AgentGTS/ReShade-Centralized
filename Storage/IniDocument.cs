@@ -9,7 +9,11 @@ public sealed class IniDocument {
 
     private static string? Section(string line) {
         line = line.Trim();
-        return line.StartsWith('[') && line.EndsWith(']') ? line[1..^1].Trim() : null;
+        if (!line.StartsWith('['))
+            return null;
+        // ReShade ignores trailing text (for example a comment) after the first closing bracket.
+        int end = line.IndexOf(']');
+        return line[1..(end < 0 ? line.Length : end)].Trim();
     }
 
     internal IReadOnlyList<IReadOnlyDictionary<string, string>> ReadSections() {
@@ -37,9 +41,26 @@ public sealed class IniDocument {
         return ordered;
     }
 
-    public string? Get(string section, string key) {
+    public string? Get(string section, string key) => Entries(section, key).FirstOrDefault().Value;
+
+    // ReShade appends each occurrence. Decode each line separately so a trailing comma
+    // and the next line's separator never turn into an escaped comma.
+    public string[] GetList(string section, string key) =>
+        Entries(section, key).SelectMany(entry => Split(entry.Value)).ToArray();
+
+    // Keep repeated shortcut rows separate. A blank shortcut still occupies a hotkey slot.
+    internal void MapList(string section, string key, Func<string, string> map) {
+        foreach (var (index, value) in Entries(section, key)) {
+            string updated = Join(Split(value).Select(map));
+            if (updated != value)
+                lines[index] = key + "=" + updated;
+        }
+    }
+
+    private IEnumerable<(int Index, string Value)> Entries(string section, string key) {
         string current = "";
-        foreach (string line in lines) {
+        for (int i = 0; i < lines.Count; i++) {
+            string line = lines[i];
             if (Section(line) is { } name) {
                 current = name;
                 continue;
@@ -49,10 +70,8 @@ public sealed class IniDocument {
             if (equals >= 0
                 && current.Equals(section, StringComparison.OrdinalIgnoreCase)
                 && line[..equals].Trim().Equals(key, StringComparison.OrdinalIgnoreCase))
-                return line[(equals + 1)..].Trim();
+                yield return (i, line[(equals + 1)..].Trim());
         }
-
-        return null;
     }
 
     public void Set(string section, string key, string value) {
@@ -66,8 +85,10 @@ public sealed class IniDocument {
         for (int i = 0; i < lines.Count; i++) {
             if (Section(lines[i]) is { } name) {
                 current = name;
-                if (current.Equals(section, StringComparison.OrdinalIgnoreCase))
-                    lines[i] = "[" + section + "]";
+                if (current != section && current.Equals(section, StringComparison.OrdinalIgnoreCase)) {
+                    int close = lines[i].IndexOf(']');
+                    lines[i] = "[" + section + "]" + (close < 0 ? "" : lines[i][(close + 1)..]);
+                }
             }
 
             if (!current.Equals(section, StringComparison.OrdinalIgnoreCase))

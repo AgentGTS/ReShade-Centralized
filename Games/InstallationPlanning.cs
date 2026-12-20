@@ -36,7 +36,7 @@ public sealed record InstallationPlan(
         && Links.SequenceEqual(other.Links) && ObsoleteLinks.SequenceEqual(other.ObsoleteLinks)
         && LocalSearchPaths.SequenceEqual(other.LocalSearchPaths);
 
-    public string Describe() {
+    public string Describe(bool includeReplacementWarning = true) {
         var lines = new List<string>();
         foreach (InstallationLink link in Links) {
             (string path, string target) = link.Destination;
@@ -55,7 +55,7 @@ public sealed record InstallationPlan(
 
         lines.AddRange(LocalSearchPaths.Select(path => "Keep local shaders/textures: reshade-shaders\\" +
             Path.GetFileName(path)));
-        if (RequiresConfirmation)
+        if (RequiresConfirmation && includeReplacementWarning)
             lines.Add(ReplacementWarning);
         if (Conflict != null)
             lines.Add(Conflict);
@@ -121,11 +121,16 @@ public static class InstallationPlanner {
             else if (!owned && file.LinkTarget != null && !file.CanReplaceLink)
                 conflict = "An unmanaged symbolic link occupies this path. Resolve it before installing: " + path;
 
-            if (conflict == null && path == config && !File.Exists(destination.Target) && file.HasFileTarget) {
-                byte[] contents = ConfigurationService.ReadConfigurationBytes(config);
-                source = new(config, LocalFiles.HashBytes(contents));
-                IniDocument document = ConfigurationService.ParseConfiguration(contents);
-                if (ConfigurationService.SelectedPreset(document, directory) is { } selected)
+            if (conflict == null && path == config && !File.Exists(destination.Target)) {
+                IniDocument? document = null;
+                if (file.HasFileTarget) {
+                    byte[] contents = ConfigurationService.ReadConfigurationBytes(config);
+                    source = new(config, LocalFiles.HashBytes(contents));
+                    document = ConfigurationService.ParseConfiguration(contents);
+                } else if (previous == null)
+                    document = new IniDocument();
+
+                if (document != null && ConfigurationService.ImportPreset(document, directory) is { } selected)
                     preset = new(selected, LocalFiles.Hash(selected));
             }
 
